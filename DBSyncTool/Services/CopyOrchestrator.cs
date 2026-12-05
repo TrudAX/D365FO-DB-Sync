@@ -12,7 +12,7 @@ namespace DBSyncTool.Services
     {
         private readonly AppConfiguration _config;
         private Tier2DataService _tier2Service;
-        private readonly AxDbDataService _axDbService;
+        private AxDbDataService _axDbService;
         private readonly Action<string> _logger;
         private readonly TimestampManager _timestampManager;
         private readonly MaxRecIdManager _maxRecIdManager;
@@ -458,6 +458,8 @@ namespace DBSyncTool.Services
                 // Tables to Exclude, Copy strategy), so a table that failed can be fixed and
                 // this button pressed again. Already inserted tables are never re-processed.
                 _tier2Service = new Tier2DataService(_config.Tier2Connection, _logger);
+                // AxDB too: its credentials may have been replaced (e.g. new JIT credentials)
+                _axDbService = new AxDbDataService(_config.AxDbConnection, _logger);
                 await ReapplyFiltersAndStrategiesAsync();
 
                 var pendingTables = _tables.Where(t => t.Status == TableStatus.Pending).ToList();
@@ -574,6 +576,8 @@ namespace DBSyncTool.Services
                 // Refresh Tier2 connection using the latest configuration before retrying
                 _logger("Refreshing Tier2 connection before retry");
                 _tier2Service = new Tier2DataService(_config.Tier2Connection, _logger);
+                // AxDB too: its credentials may have been replaced (e.g. new JIT credentials)
+                _axDbService = new AxDbDataService(_config.AxDbConnection, _logger);
 
                 var failedTables = _tables
                     .Where(t => t.Status == TableStatus.FetchError ||

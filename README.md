@@ -63,6 +63,16 @@ GRANT VIEW DATABASE PERFORMANCE STATE TO [SyncDBReader];
 exec sp_set_database_firewall_rule N'SyncDBReader', '<yourIP>', '<yourIP>'
 ```
 
+**Unified environments (managed in the Power Platform admin center): Request JIT in the tool**
+
+For a unified sandbox (Tier2 source) or unified developer environment (UDE, e.g. an AxDB target in Azure SQL) there is no LCS page. Instead of Visual Studio's **Tools → SQL Credentials for Dynamics 365 FinOps...** you can request the just-in-time credentials directly on the **Connection** tab:
+1. Enter the environment's **Environment URL**: the Dataverse URL from Power Platform admin center → Environments → environment, e.g. `https://myenv.crm4.dynamics.com` (not the `...operations.dynamics.com` URL)
+2. Click **Request JIT** next to it. The first request of a session opens the browser for the Microsoft Entra sign-in; you need the **System administrator** role in the environment
+3. The tool detects this machine's public IPv4 address (via `api.ipify.org`), requests the credentials for it (Tier2: **Reader**, AxDB: **Writer**), fills in **Server\Database**, **Username** and **Password** and waits until a test login works (up to 3 minutes)
+4. The remaining validity is shown next to the **Config** dropdown on every tab (e.g. `JIT  AxDB: 11h 51m left (until 00:46)`) and next to the button: orange below 60 minutes, red below 15 minutes / expired, with a warning in the log. Request new credentials before starting a long run when little time is left
+
+Notes: a new request invalidates your previous JIT credentials for that environment (also those used in SSMS or Visual Studio). The button is disabled while an operation runs. The Environment URL and the new credentials are saved to the configuration right away, and the next Process Tables / Retry Failed reconnects both Tier2 and AxDB with them (no new Discover Tables needed). Not available for LCS-managed environments. The tool calls the same Dataverse action as Visual Studio (`msprov_getfinopssqljitaccessasync`), which Microsoft does not document as a public API.
+
 ### Step 3: Create Local Database User
 
 Create a user with db_owner role on your local SQL Server:
@@ -78,6 +88,7 @@ EXEC sp_addrolemember 'db_owner', [SyncDBReaderLocal];
 1. **Enter Connection Details** (Connection tab):
    - Tier2: Server address, database name, username, password from Step 2
    - AxDB: localhost\AxDB, username, password from Step 3
+   - Unified environments: Environment URL + **Request JIT** fills in the credentials (see Step 2)
 
 2. **Set Tables and Strategies** (Tables tab):
 

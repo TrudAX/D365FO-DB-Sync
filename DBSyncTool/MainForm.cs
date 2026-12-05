@@ -25,6 +25,7 @@ namespace DBSyncTool
         public MainForm()
         {
             InitializeComponent();
+            InitializeJitAccessControls();
             _configManager = new ConfigManager();
             _tablesBindingList = new BindingList<TableInfo>();
 
@@ -328,6 +329,7 @@ namespace DBSyncTool
             txtAxDbUsername.Text = _currentConfig.AxDbConnection.Username;
             txtAxDbPassword.Text = _currentConfig.AxDbConnection.Password;
             nudAxDbCmdTimeout.Value = _currentConfig.AxDbConnection.CommandTimeout;
+            LoadJitSettingsIntoUI();
 
             nudParallelWorkers.Value = _currentConfig.ParallelWorkers;
             nudDisableIndexesThreshold.Value = Math.Max(0,
@@ -416,6 +418,7 @@ namespace DBSyncTool
             _currentConfig.AxDbConnection.Username = txtAxDbUsername.Text;
             _currentConfig.AxDbConnection.Password = txtAxDbPassword.Text;
             _currentConfig.AxDbConnection.CommandTimeout = (int)nudAxDbCmdTimeout.Value;
+            SaveJitSettingsFromUI();
 
             _currentConfig.ParallelWorkers = (int)nudParallelWorkers.Value;
             _currentConfig.DisableIndexesThreshold = (int)nudDisableIndexesThreshold.Value;
@@ -631,6 +634,7 @@ namespace DBSyncTool
             btnProcessSelected.Enabled = !_isExecuting && hasSelection && _orchestrator != null;
             btnRunAll.Enabled = !_isExecuting;
             btnStop.Enabled = _isExecuting;
+            UpdateJitButtonStates();
 
             // Menu items enabled/disabled state
             saveToolStripMenuItem.Enabled = !_isExecuting;
