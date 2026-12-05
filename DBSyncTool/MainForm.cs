@@ -1019,7 +1019,7 @@ namespace DBSyncTool
                         _pendingStrategyClears.Remove(table.TableName);
                     }
                 }
-            });
+            }, longRun: true);
         }
 
         private async void BtnRetryFailed_Click(object sender, EventArgs e)
@@ -1032,7 +1032,7 @@ namespace DBSyncTool
                     SaveConfigurationFromUI();
                     await _orchestrator.RetryFailedAsync();
                 }
-            });
+            }, longRun: true);
         }
 
         private async void BtnProcessSelected_Click(object sender, EventArgs e)
@@ -1107,7 +1107,7 @@ namespace DBSyncTool
 
                 // Discovery inside Run All rebuilt the table list from the current strategy
                 _pendingStrategyClears.Clear();
-            });
+            }, longRun: true);
         }
 
         private void BtnStop_Click(object sender, EventArgs e)
@@ -1736,8 +1736,16 @@ namespace DBSyncTool
             }
         }
 
-        private async Task ExecuteOperationAsync(Func<Task> operation)
+        /// <param name="longRun">
+        /// True for Process Tables / Run All / Retry Failed: JIT credentials with less than an
+        /// hour left are confirmed before such a run starts (see ConfirmJitValidityForRun).
+        /// </param>
+        private async Task ExecuteOperationAsync(Func<Task> operation, bool longRun = false)
         {
+            // Expired or soon expiring JIT credentials: ask before anything starts
+            if (!ConfirmJitValidityForRun(longRun))
+                return;
+
             try
             {
                 _isExecuting = true;

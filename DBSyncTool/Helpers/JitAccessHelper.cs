@@ -243,6 +243,28 @@ namespace DBSyncTool.Helpers
             return level;
         }
 
+        /// <summary>
+        /// Remaining JIT validity (minutes) below which starting a long run (Process Tables,
+        /// Run All, Retry Failed) asks for confirmation.
+        /// </summary>
+        public const int MinimumMinutesForLongRun = 60;
+
+        /// <summary>
+        /// Reason not to start an operation with these JIT credentials, or null when they are
+        /// fine: they already expired (any operation), or less than
+        /// <see cref="MinimumMinutesForLongRun"/> minutes are left for a long run.
+        /// </summary>
+        public static string? DescribeRunRisk(string connectionName, DateTimeOffset expiration, DateTimeOffset now, bool longRun)
+        {
+            var remaining = expiration - now;
+            string until = expiration.ToLocalTime().ToString("HH:mm");
+            if (remaining <= TimeSpan.Zero)
+                return $"{connectionName}: the JIT credentials expired at {until}.";
+            if (longRun && remaining < TimeSpan.FromMinutes(MinimumMinutesForLongRun))
+                return $"{connectionName}: the JIT credentials are valid for only {FormatRemaining(remaining).Replace(" left", "")} more (until {until}).";
+            return null;
+        }
+
         /// <summary>First sentence of an error message (single line, at most <paramref name="maxLength"/> characters), for repeated log lines.</summary>
         public static string FirstSentence(string? message, int maxLength = 160)
         {

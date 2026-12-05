@@ -302,6 +302,42 @@ namespace DBSyncTool
             _ => Color.Firebrick
         };
 
+        /// <summary>
+        /// Asked before an operation starts: JIT credentials that already expired (any
+        /// operation) or expire within <see cref="JitAccessHelper.MinimumMinutesForLongRun"/>
+        /// minutes (long runs: Process Tables, Run All, Retry Failed) can let the run fail
+        /// halfway. Returns false when the user decides not to start. Credentials entered by
+        /// hand have no known expiry and are not checked.
+        /// </summary>
+        private bool ConfirmJitValidityForRun(bool longRun)
+        {
+            var now = DateTimeOffset.Now;
+            var risks = new[] { _jitTier2, _jitAxDb }
+                .Where(target => target.HasActiveJit)
+                .Select(target => JitAccessHelper.DescribeRunRisk(target.Name, target.Expiration!.Value, now, longRun))
+                .Where(risk => risk != null)
+                .ToList();
+            if (risks.Count == 0)
+                return true;
+
+            foreach (var risk in risks)
+                Log($"[JIT] WARNING - {risk}");
+
+            var answer = MessageBox.Show(
+                string.Join("\n", risks) + "\n\n" +
+                "A run that still needs a connection after the credentials expired fails. " +
+                "Request new ones first (Connection tab > Request JIT).\n\nStart anyway?",
+                "JIT credentials", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer == DialogResult.Yes)
+            {
+                Log("[JIT] Starting anyway (confirmed by the user)");
+                return true;
+            }
+
+            Log("[JIT] Operation not started - request new JIT credentials first");
+            return false;
+        }
+
         /// <summary>No new credentials while an operation runs: its connections use the current ones.</summary>
         private void UpdateJitButtonStates()
         {
