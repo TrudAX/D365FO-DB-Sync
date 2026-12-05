@@ -25,7 +25,7 @@ dotnet run --project DBSyncTool/DBSyncTool.csproj
 
 Version format: `1.0.YYYY.DayOfYear` (auto-increments with each build using MSBuild properties)
 
-**Dependencies:** `Microsoft.Data.SqlClient`, `Microsoft.PowerShell.SDK`
+**Dependencies:** `Microsoft.Data.SqlClient`, `Microsoft.PowerShell.SDK`, `Azure.Identity` (Entra sign-in for [Request JIT](#request-jit-unified-environments); already a transitive dependency of SqlClient, referenced explicitly)
 
 ## Creating Releases
 
@@ -105,6 +105,8 @@ CREATE USER [myDBReader] WITH PASSWORD = 'YOUR_SECURE_PASSWORD_HERE';
 EXEC sp_addrolemember N'db_datareader', N'myDBReader';
 GRANT VIEW DATABASE PERFORMANCE STATE TO [myDBReader];
 ```
+
+**Unified environments** (managed in the Power Platform admin center, no LCS page): enter the environment's Dataverse **Environment URL** on the Connection tab and click **Request JIT** — see [Request JIT](#request-jit-unified-environments).
 
 ### Step 3: Create Local Database User
 
@@ -224,6 +226,9 @@ By default, the system matches the last X records between AxDB and Tier2. For so
 - Executes `BACKUP DATABASE` with real-time progress polling via DMV
 - Returns resolved backup path on success (stored in config as `LastBackupPath`)
 
+**JitAccessService** (`Services/JitAccessService.cs`)
+- Requests just-in-time SQL credentials of a unified environment (Dataverse action `msprov_getfinopssqljitaccessasync`), public IPv4 lookup, login probe — see [Request JIT](#request-jit-unified-environments)
+
 ### Data Flow (Two Stages)
 
 1. **Discover Tables**: Discovers tables from Tier2, applies inclusion/exclusion patterns, validates schemas against AxDB, generates fetch SQL for each table
@@ -275,7 +280,7 @@ TableName|RecordCount|sql:CustomQuery -truncate|-notruncate
 - **Tables to Exclude / System Excluded Tables / Tables to Copy** are re-applied: a table now matched by an exclusion pattern (or no longer matched by an inclusion pattern) becomes `Excluded` and is skipped. A System-strategy table whose list toggle was switched off is excluded the same way.
 - **Failed tables** (`FetchError` / `InsertError`, which includes tables cancelled by the auto-stop on first failure) are reset to `Pending` with their cached data disposed, so they are retried with the current settings. A failed **System** table is re-validated against Tier2/AxDB first (`ReapplyStrategyForTable`) and stays failed if it is still missing or its schema still differs.
 - **Copy strategy and saved values** are re-applied to every remaining table via `ApplyStrategyToTable` (fetch SQL, record count, estimated size, `UseTruncate`/`NoTruncate`, optimized-mode flags, timestamps and MaxRecId). No database round-trip: the metadata found during Discover Tables is kept.
-- The **Tier2 connection is rebuilt** from the saved configuration, so edited credentials/server take effect (same as **Retry Failed**).
+- The **Tier2 and AxDB connections are rebuilt** from the saved configuration, so edited credentials/server (e.g. new [JIT credentials](#request-jit-unified-environments)) take effect (same as **Retry Failed**).
 - A table that is **no longer excluded is not brought back**: the grid row is a stub without TableId or field list, which only Discover Tables can fill. Run Discover Tables for that.
 - `BtnProcessTables_Click` rejects duplicate strategy lines first (same check as Discover Tables), and the orchestrator parses all strategy lines before changing anything, so an invalid line aborts the run instead of half-applying it.
 - Every re-applied strategy, every newly excluded table and a summary line are written to the log.
@@ -385,6 +390,25 @@ D365FO has metadata/security tables that are NOT registered in SQLDICTIONARY and
   - **Identical-schema required**: Tier2 and AxDB column sets must match exactly; otherwise `FetchError` naming the differing columns
 - **Est Size(MB)** = full table size (`SizeGB × 1024`), since the entire table is copied.
 - **Processing** (`CopyOrchestrator.ProcessTableSystemModeAsync` → `AxDbDataService.InsertSystemTableDataAsync`): fetch full table → disable triggers → `TRUNCATE` (falls back to `DELETE` if FK/view-referenced) → `SqlBulkCopy` all columns → re-enable triggers. **No** delta comparison, RecId/sequence update, or timestamp persistence. Existing copy strategies are ignored for these tables.
+
+### Request JIT (unified environments)
+
+Unified sandbox / developer environments (UDE) managed in the Power Platform admin center have no LCS **Database accounts** page; Microsoft documents only Visual Studio's **Tools → SQL Credentials for Dynamics 365 FinOps...** to get just-in-time SQL credentials. That dialog calls a Dataverse Web API action, which the **Request JIT** buttons on the Connection tab call too (one for Tier2, one for AxDB).
+
+- **Config**: `ConnectionSettings.EnvironmentUrl` per connection (`Tier2Connection` / `AxDbConnection`) = the environment's **Dataverse** URL (`https://xxx.crm4.dynamics.com`), shown as the **Environment URL** textbox next to the button. `JitAccessHelper.NormalizeEnvironmentUrl` accepts it with/without scheme or path, normalizes to `https://host/` and rejects the finance and operations URL (`.operations.` / `.axcloud.`) with a hint.
+- **Flow** (`MainForm.JitAccess.cs` → `Services/JitAccessService.cs`; all pure parts in `Helpers/JitAccessHelper.cs`):
+  1. Public IPv4 of the machine: `https://api.ipify.org`, fallback `https://ipv4.icanhazip.com` (`IsUsablePublicIpv4` rejects private/loopback/IPv6 answers) — the firewall rule needs the public address.
+  2. Tenant: `DiscoverTenantIdAsync` sends `GET <env URL>/api/data/v9.2/` with an empty `Authorization: Bearer` header; Dataverse answers 401 with `WWW-Authenticate: Bearer authorization_uri=https://login.microsoftonline.com/<tenant>/oauth2/authorize, ...` (`JitAccessHelper.ParseTenantIdFromChallenge`; read via `Headers.TryGetValues` — the typed `WwwAuthenticate` collection drops this header because the URI is unquoted). Signing in to the **environment's tenant** instead of the account's home tenant is required for guest accounts (partner users): with the home-tenant token the action returned `403 The user is not a member of the organization (0x80072560)`. Fallback when not found: `organizations`.
+  3. Token: `Azure.Identity.InteractiveBrowserCredential` (default public client, `TenantId` = the discovered tenant), scope `<env URL>/.default`. One static credential per tenant per process, so only the first request of a session opens the browser; later requests to the same tenant are silent. The log shows the signed-in account and tenant (`DescribeAccessToken`: `upn` / `preferred_username` / `unique_name` / `email` and `tid` claims; display only, signature not checked).
+  4. `POST <env URL>/api/data/v9.2/msprov_getfinopssqljitaccessasync` with `{"sqljitclientipaddress", "sqljitrole", "sqljitreason"}`; role **Reader** for Tier2, **Writer** for AxDB; reason `DBSyncTool <Tier2|AxDB> connection (<role>)`. Response fields `servername`, `databasename`, `sqljitusername`, `sqljitpassword`, `sqljitexpiration`, `sqljitrole`, `ipaddress` (`JitAccessHelper.ParseResponse`, case-insensitive, throws when server/database/user/password is missing). Errors show the Dataverse error message plus a hint for 404 (no such action → not a unified PPAC environment / wrong URL) and 401/403 (the signed-in account must be a user of the environment with System administrator).
+  5. Fills **Server\Database** (`servername\databasename`; `.database.windows.net` appended only to a bare server name), **Username**, **Password**; the status label shows `valid until <local time>`. The password is never logged.
+  6. Login probe (`WaitUntilLoginWorksAsync`): the backend needs time to create login and firewall rule (d365bap.tools waits 60 s), so a `SELECT 1` with `Pooling=false` is tried every 10 s for up to 3 minutes; result logged (`login verified after Ns` or a warning — the credentials stay filled in).
+- **Saved right away** (`SaveJitCredentials`): on success the connection's Environment URL, Server\Database, Username, Password and JitExpiration are written into `_currentConfig` and the config file is saved — only these four values, so other unsaved form edits are not saved and no saved-values prompt runs (the old JIT password stops working anyway). The URLs are also part of every normal save (`SaveConfigurationFromUI` → `SaveJitSettingsFromUI`). Process Tables and Retry Failed rebuild both the Tier2 and the AxDB data service from the saved config, so new credentials work without a new Discover Tables.
+- **Validity countdown**: `ConnectionSettings.JitExpiration` (saved with the credentials, so it survives a restart) drives a label next to the Config dropdown (`lblJitCountdown`, visible on every tab, e.g. `JIT  AxDB: 11h 51m left (until 00:46)`) and the status label next to each button (`11h 51m left`). A 15 s `Timer` refreshes both (`UpdateJitCountdown`). Colors: green, orange below 60 min, red below 15 min / expired (`JitAccessHelper.ExpiryLevel`, thresholds `ExpiryWarningMinutes` = 60, 15); each time the level rises a `[JIT] ... WARNING` line is logged (not for the level a config already had when it was loaded). The countdown only applies while Username/Password still equal the JIT values it was set for (`JitTarget.HasActiveJit`): credentials replaced by hand hide it, and `SaveJitSettingsFromUI` then saves `JitExpiration = null`. Text formatting: `JitAccessHelper.FormatRemaining` (floors to whole minutes, `<1m left`, `expired`).
+- The buttons are disabled while an operation runs (`UpdateJitButtonStates` from `UpdateButtonStates`); a second click on a running request cancels it.
+- A new JIT credential **invalidates the user's previous one** for that environment (Visual Studio / SSMS sessions using it stop working).
+- The controls are created in code (`InitializeJitAccessControls`, called right after `InitializeComponent`), not in `MainForm.Designer.cs`, so the feature lives in its own files; their designer-style coordinates are scaled by `CurrentAutoScaleDimensions / (7, 15)` (the designer's `AutoScaleDimensions`), because the designer controls were already auto-scaled when they are added.
+- The action is undocumented (same one the community module d365bap.tools uses in `Get-UdeDbJit`) and may change; LCS-managed environments don't have it (request credentials in LCS as before).
 
 ### SQLDICTIONARY Caching
 
