@@ -194,6 +194,7 @@ Write-Host "Uploading $BackupFilePath..."
   - **Timestamp Tracking**: Automatic persistence of sync state for future optimizations
 - **Smart Field Mapping**: Automatically maps common fields between source and destination
 - **Parallel Execution**: Configurable parallel workers (1-50) for concurrent table processing
+- **Columnstore Guard**: works around a SQL Server 2019 bug: a bulk insert into a table that has a nonclustered columnstore index *and* a nonclustered index on `SYSROWVERSION` (D365 creates both, e.g. on GENERALJOURNALACCOUNTENTRY, CUSTINVOICETRANS, the RETAILTRANSACTION* tables) fails with error 3624 and a stack dump, and the session is killed. Before every bulk insert into such a table the columnstore index is disabled and rebuilt afterwards (a few seconds for 500,000 rows), in every outcome. It is marked with the extended property `DBSyncTool_DisabledForLoad` while it is disabled, so the pre-run check and **Rebuild Indexes** cover it like the indexes of the in-memory TRUNCATE-mode load; in INCREMENTAL mode it runs inside the table's transaction, so a rollback re-enables it by itself
 - **Delta Comparison**: Smart comparison using RECVERSION + datetime fields to skip unchanged records
 - **Post-Transfer Actions**: Configurable chain of actions after successful sync:
   - **SQL Scripts**: Run custom SQL commands (e.g., cleanup, index rebuild)

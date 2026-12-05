@@ -351,6 +351,14 @@ Each of the three has an overload taking a `SqlConnection` so the logic can be e
 the SQL-authentication connection string. If AxDB cannot be reached the check logs a warning and
 lets the operation proceed, so the real connection error is what the user sees.
 
+**Two ownership records, one check.** The in-memory route above records its indexes in breadcrumb
+files; the [columnstore guard](#columnstore-guard-sql-server-bug-3624) records its indexes in AxDB
+as the `DBSyncTool_DisabledForLoad` extended property on the index. `GetOwnDisabledIndexesAsync`
+returns both (marker-owned ones via `GetMarkedDisabledIndexesAsync` /
+`StreamIndexSql.ListMarkedDisabledSql`: disabled + marker, `dbo` tables), so the pre-run check blocks
+on a columnstore leftover too and **Rebuild Indexes** rebuilds it and drops its marker. It therefore
+always connects to AxDB (one catalog query), not only when breadcrumb files exist.
+
 ### Strategy Changes vs Saved Values
 
 Saved values (SysRowVersion timestamps + MaxRecId, **Saved Values** tab) put a table into INCREMENTAL mode, which fetches only rows newer than the stored timestamp. A strategy edit that *widens* the fetch (for example raising the record count) would therefore not be applied on the next run — but an edit that narrows it works fine with the saved values, so they are never cleared without asking. `Helpers/SavedValuesHelper.cs` implements the detection:
@@ -385,6 +393,16 @@ D365FO has metadata/security tables that are NOT registered in SQLDICTIONARY and
   - **Identical-schema required**: Tier2 and AxDB column sets must match exactly; otherwise `FetchError` naming the differing columns
 - **Est Size(MB)** = full table size (`SizeGB × 1024`), since the entire table is copied.
 - **Processing** (`CopyOrchestrator.ProcessTableSystemModeAsync` → `AxDbDataService.InsertSystemTableDataAsync`): fetch full table → disable triggers → `TRUNCATE` (falls back to `DELETE` if FK/view-referenced) → `SqlBulkCopy` all columns → re-enable triggers. **No** delta comparison, RecId/sequence update, or timestamp persistence. Existing copy strategies are ignored for these tables.
+
+### Columnstore Guard (SQL Server bug 3624)
+
+On SQL Server 2019 (seen on 15.0.4500.2, RTM-CU32-GDR) **any SqlBulkCopy** (with or without TableLock, even 100 rows) into a table that has an enabled **nonclustered columnstore index** (type 6) **and** an enabled nonclustered rowstore index containing a **rowversion** column (`SYSROWVERSION`, `system_type_id` 189 — D365 creates these itself, named `dbo<TABLE><GUID>`) fails with assertion 3624 / error 17066 (`xmerror.cpp`, stack dump) and the session is killed. `INSERT … SELECT` is not affected. Affected D365 tables include GENERALJOURNALACCOUNTENTRY, GENERALJOURNALENTRY, CUSTINVOICEJOUR/TRANS, BUDGETTRANSACTIONHEADER/LINE, RETAILCUSTINVOICEJOURTABLE and the RETAILTRANSACTION* tables.
+
+- `StreamIndexSql.ListColumnstoreSql` lists the type-6 indexes with disabled flag, marker and `rowversion_index_enabled`. `AxDbDataService.DisableColumnstoreForBulkLoadAsync` runs right before **every** SqlBulkCopy into an AxDB table: enabled + `rowversion_index_enabled` → marker (extended property `DBSyncTool_DisabledForLoad`) + `ALTER INDEX … DISABLE`; disabled with marker → leftover, rebuilt too; disabled without marker → D365's own, untouched; stale marker on an enabled index → dropped. Rebuilding a columnstore index of 500,000 rows takes 2–10 s.
+- **In-memory route** (`InsertDataAsync`, standard / delta / optimized TRUNCATE branch) and **System route** (`InsertSystemTableDataAsync`): rebuilt with `RebuildIndexesAsync` after the bulk copy; after a failure/cancel `RebuildColumnstoreAfterFailureAsync` rebuilds on a fresh connection (the bug kills the session) and the triggers are re-enabled on a fresh connection when the old one is closed (`EnableTriggersAfterFailureAsync`). A failed rebuild after a successful load → `IndexRebuildException`.
+- **INCREMENTAL route** (`CopyOrchestrator.ProcessTableOptimizedAsync`, its own SqlBulkCopy inside the table's transaction): `DisableColumnstoreInTransactionAsync` / `RebuildColumnstoreInTransactionAsync` run inside that transaction, so a rollback (including the one SQL Server does when the session dies) re-enables the index and drops the marker by itself.
+- **Get SQL** appends a `COLUMNSTORE GUARD` section for every route (`SqlPreviewBuilder.ColumnstoreGuardNote`).
+- Verified on a real AxDB: Force truncate copy of the affected tables (previously error 3624) and an INCREMENTAL run inserting missing rows (previously error 3624) both succeed; no disabled columnstore index, marker or disabled trigger left.
 
 ### SQLDICTIONARY Caching
 
