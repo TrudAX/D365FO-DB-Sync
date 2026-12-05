@@ -21,7 +21,7 @@ namespace DBSyncTool.Services
     /// Every row is copied into a buffer with GetValues (columns in order → SequentialAccess
     /// is fine) and served from there; only one row is held, memory stays flat.
     /// </summary>
-    public sealed class Tier2ChunkedReader : IDataReader
+    public sealed class Tier2ChunkedReader : IDataReader, IRewindableDataReader
     {
         private readonly string _connectionString;
         private readonly int _commandTimeout;
@@ -192,6 +192,20 @@ namespace DBSyncTool.Services
         {
             int delay = PrepareResume(ex);
             await Task.Delay(TimeSpan.FromSeconds(delay), _cancellationToken);
+        }
+
+        /// <summary>
+        /// AxDB-side resume: the bulk insert failed and only the rows up to
+        /// <paramref name="lastRecId"/> are committed. The open chunk is cancelled and the next
+        /// Read() opens a new chunk after that RecId (the newest-N boundary is kept).
+        /// </summary>
+        public void RewindAfter(long? lastRecId)
+        {
+            DisposeConnection(cancelReader: true, clearPool: false);
+            LastRecId = lastRecId ?? long.MinValue;
+            _done = false;
+            _hasRow = false;
+            _rowsInChunk = 0;
         }
 
         public bool Read()

@@ -1829,6 +1829,7 @@ namespace DBSyncTool.Services
                 _logger($"[{table.TableName}] STREAM: {rows:N0} rows, ~{totalMb:N0} MB loaded in {totalSeconds:F2}s " +
                         $"({(totalSeconds > 0 ? totalMb / totalSeconds : 0):F1} MB/s, {(totalSeconds > 0 ? rows / totalSeconds : 0):N0} rows/s)" +
                         (chunked != null ? $", {chunked.ChunksOpened:N0} Tier2 chunk queries, {chunked.Resumes} resume(s)" : ", single reader") +
+                        (load.Resumes > 0 ? $", {load.Resumes} AxDB resume(s) after a concurrent table change" : "") +
                         $"; indexes: {load.IndexesDisabled + load.IndexesPreDisabled} disabled during the load, rebuilt in {load.RebuildSeconds:F2}s" +
                         (load.IndexesKeptForForeignKeys > 0 ? $", {load.IndexesKeptForForeignKeys} kept enabled (FK)" : "") +
                         (load.IndexesLeftDisabled > 0 ? $", {load.IndexesLeftDisabled} left disabled (D365)" : ""));
@@ -1924,50 +1925,79 @@ namespace DBSyncTool.Services
 
             try
             {
-                // STREAM: large tables whose AxDB content ends up exactly the fetched set anyway
-                // (System, TRUNCATE, whole-table RecId copy without saved timestamps) are piped
-                // from the Tier2 reader into SqlBulkCopy instead of being loaded into memory.
-                // StreamModeRules never selects optimized-mode tables.
-                bool stream = StreamModeRules.ShouldStream(table, out string streamReason);
-
-                // System tables: always full TRUNCATE + insert, no SQLDICTIONARY/RecId/sequence logic
-                if (table.StrategyType == CopyStrategyType.System)
+                // A bulk insert broken by a concurrent schema/statistics change of the target
+                // table is retried for this table only (BulkInsertSchemaChangeRetry), so the
+                // auto-stop does not cancel every other running table.
+                for (int retriesDone = 0; ; retriesDone++)
                 {
-                    if (stream)
-                        await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
-                    else
-                        await ProcessTableSystemModeAsync(table, cancellationToken);
-                    return;
-                }
+                    await RouteSingleTableAsync(table, cancellationToken);
 
-                if (stream)
-                {
-                    await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
-                    return;
-                }
+                    bool failed = table.Status is TableStatus.InsertError or TableStatus.FetchError;
+                    if (!BulkInsertSchemaChangeRetry.ShouldRetry(failed, table.Error, retriesDone, cancellationToken.IsCancellationRequested))
+                        break;
 
-                // Force truncate mode skips optimization - just truncate and insert
-                if (table.UseTruncate)
-                {
-                    await ProcessTableStandardModeAsync(table, cancellationToken);
-                    return;
-                }
+                    int retry = retriesDone + 1;
+                    int delay = BulkInsertSchemaChangeRetry.DelayFor(retry);
+                    _logger($"[{table.TableName}] Bulk insert broken by a concurrent change of the AxDB table ({table.Error}) - " +
+                            $"retrying this table {retry}/{BulkInsertSchemaChangeRetry.MaxRetries} in {delay}s; other tables keep running");
+                    await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
 
-                // Route to optimized mode if available
-                if (table.UseOptimizedMode)
-                {
-                    await ProcessTableOptimizedAsync(table, cancellationToken);
-                    return;
+                    table.Status = TableStatus.Pending;
+                    table.Error = string.Empty;
+                    ReleaseTableMemory(table);
                 }
-
-                // Standard mode
-                await ProcessTableStandardModeAsync(table, cancellationToken);
             }
             finally
             {
                 totalStopwatch.Stop();
                 table.TotalTimeSeconds = (decimal)totalStopwatch.Elapsed.TotalSeconds;
             }
+        }
+
+        /// <summary>
+        /// Picks the route for one table and runs it once (System → STREAM → UseTruncate →
+        /// optimized → standard). Each route sets the table status and error itself.
+        /// </summary>
+        private async Task RouteSingleTableAsync(TableInfo table, CancellationToken cancellationToken)
+        {
+            // STREAM: large tables whose AxDB content ends up exactly the fetched set anyway
+            // (System, TRUNCATE, whole-table RecId copy without saved timestamps) are piped
+            // from the Tier2 reader into SqlBulkCopy instead of being loaded into memory.
+            // StreamModeRules never selects optimized-mode tables.
+            bool stream = StreamModeRules.ShouldStream(table, out string streamReason);
+
+            // System tables: always full TRUNCATE + insert, no SQLDICTIONARY/RecId/sequence logic
+            if (table.StrategyType == CopyStrategyType.System)
+            {
+                if (stream)
+                    await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
+                else
+                    await ProcessTableSystemModeAsync(table, cancellationToken);
+                return;
+            }
+
+            if (stream)
+            {
+                await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
+                return;
+            }
+
+            // Force truncate mode skips optimization - just truncate and insert
+            if (table.UseTruncate)
+            {
+                await ProcessTableStandardModeAsync(table, cancellationToken);
+                return;
+            }
+
+            // Route to optimized mode if available
+            if (table.UseOptimizedMode)
+            {
+                await ProcessTableOptimizedAsync(table, cancellationToken);
+                return;
+            }
+
+            // Standard mode
+            await ProcessTableStandardModeAsync(table, cancellationToken);
         }
 
         /// <summary>

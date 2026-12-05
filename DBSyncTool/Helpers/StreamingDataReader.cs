@@ -57,6 +57,25 @@ namespace DBSyncTool.Helpers
         /// <summary>Set when the Tier2 reader itself threw, so the caller can report FetchError instead of InsertError.</summary>
         public Exception? SourceException { get; private set; }
 
+        /// <summary>True when the source can restart after a RecId (chunked Tier2 reader).</summary>
+        public bool CanRewind => _inner is IRewindableDataReader;
+
+        /// <summary>
+        /// Restarts the source after <paramref name="lastRecId"/> (null: from the start) and
+        /// sets the row count to the <paramref name="committedRows"/> that are in AxDB: rows of
+        /// the aborted batch were counted but rolled back, and are read again. ApproxBytes is
+        /// scaled down by the same ratio. MIN/MAX RecId and MAX SysRowVersion stay as they are
+        /// (the re-read rows bring the same values).
+        /// </summary>
+        public void RewindAfter(long? lastRecId, long committedRows)
+        {
+            ((IRewindableDataReader)_inner).RewindAfter(lastRecId);
+            if (RowCount > 0)
+                ApproxBytes = (long)(ApproxBytes * Math.Min(1d, (double)committedRows / RowCount));
+            RowCount = committedRows;
+            _hasRow = false;
+        }
+
         private static int FindOrdinal(IDataReader reader, string name)
         {
             for (int i = 0; i < reader.FieldCount; i++)

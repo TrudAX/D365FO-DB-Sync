@@ -558,6 +558,22 @@ namespace DBSyncTool.Services
             public int IndexesRebuilt { get; set; }
             public double DisableSeconds { get; set; }
             public double RebuildSeconds { get; set; }
+            public int Resumes { get; set; }                  // bulk insert continued after the last committed RecId
+        }
+
+        /// <summary>
+        /// MAX(RECID) and row count of the rows a failed STREAM bulk insert left committed
+        /// (null RecId: nothing committed). Reads the table (the RECID index is disabled during the load).
+        /// </summary>
+        private async Task<(long? LastRecId, long Rows)> GetCommittedRecIdRangeAsync(
+            string tableName, SqlConnection connection, CancellationToken cancellationToken)
+        {
+            string sql = $"SELECT MAX([RECID]), COUNT_BIG(*) FROM [{tableName}]";
+            _logger($"[AxDB SQL] {sql}");
+            using var command = new SqlCommand(sql, connection) { CommandTimeout = _connectionSettings.CommandTimeout };
+            using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            return (reader.IsDBNull(0) ? null : reader.GetInt64(0), reader.GetInt64(1));
         }
 
         /// <summary>
@@ -637,26 +653,57 @@ namespace DBSyncTool.Services
                     await DisableColumnstoreForBulkLoadAsync(t, connection, toRebuild, cancellationToken);
 
                     _logger($"[AxDB] Streaming bulk insert into {t} (TableLock, batch size 10,000, no transaction)");
-                    using (var bulkCopy = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, null))
+                    var rewindable = source as StreamingDataReader;
+                    long committedBefore = 0;   // rows already in AxDB when this attempt started (after a resume)
+                    for (int resume = 0; ; resume++)
                     {
-                        bulkCopy.DestinationTableName = t;
-                        bulkCopy.BatchSize = 10000;
-                        bulkCopy.BulkCopyTimeout = 0;
-                        bulkCopy.EnableStreaming = true;
-
-                        for (int i = 0; i < source.FieldCount; i++)
+                        try
                         {
-                            string name = source.GetName(i);
-                            bulkCopy.ColumnMappings.Add(name, name);
-                        }
+                            using var bulkCopy = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, null);
+                            bulkCopy.DestinationTableName = t;
+                            bulkCopy.BatchSize = 10000;
+                            bulkCopy.BulkCopyTimeout = 0;
+                            bulkCopy.EnableStreaming = true;
 
-                        if (progress != null)
+                            for (int i = 0; i < source.FieldCount; i++)
+                            {
+                                string name = source.GetName(i);
+                                bulkCopy.ColumnMappings.Add(name, name);
+                            }
+
+                            if (progress != null)
+                            {
+                                long offset = committedBefore;
+                                bulkCopy.NotifyAfter = StreamModeRules.ProgressEveryRows;
+                                bulkCopy.SqlRowsCopied += (_, e) => progress(offset + e.RowsCopied);
+                            }
+
+                            await bulkCopy.WriteToServerAsync(source, cancellationToken);
+                            break;
+                        }
+                        catch (Exception ex) when (resume < BulkInsertSchemaChangeRetry.MaxResumes &&
+                                                   !cancellationToken.IsCancellationRequested &&
+                                                   rewindable is { CanRewind: true, SourceException: null } &&
+                                                   BulkInsertSchemaChangeRetry.IsSchemaChangeError(ex.Message))
                         {
-                            bulkCopy.NotifyAfter = StreamModeRules.ProgressEveryRows;
-                            bulkCopy.SqlRowsCopied += (_, e) => progress(e.RowsCopied);
-                        }
+                            // The batches before the aborted one are committed, in ascending RecId order:
+                            // continue after the last committed row - indexes stay disabled, no TRUNCATE.
+                            // The aborted bulk copy can leave the connection unusable: use a fresh one.
+                            try { SqlConnection.ClearPool(connection); } catch { }
+                            connection.Dispose();
+                            connection = new SqlConnection(_connectionString);
+                            await connection.OpenAsync(cancellationToken);
 
-                        await bulkCopy.WriteToServerAsync(source, cancellationToken);
+                            var (lastRecId, committedRows) = await GetCommittedRecIdRangeAsync(t, connection, cancellationToken);
+                            int delay = BulkInsertSchemaChangeRetry.DelayFor(resume + 1);
+                            result.Resumes++;
+                            _logger($"[AxDB] {t}: bulk insert broken by a concurrent change of the table ({ex.Message}) with {committedRows:N0} rows committed - " +
+                                    $"resume {resume + 1}/{BulkInsertSchemaChangeRetry.MaxResumes} in {delay}s, continuing after " +
+                                    (lastRecId.HasValue ? $"RecId {lastRecId}" : "the start") + " (no TRUNCATE, indexes stay disabled)");
+                            await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
+                            rewindable.RewindAfter(lastRecId, committedRows);
+                            committedBefore = committedRows;
+                        }
                     }
                 }
                 catch (Exception ex)
