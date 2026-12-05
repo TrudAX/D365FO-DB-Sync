@@ -1694,6 +1694,207 @@ namespace DBSyncTool.Services
         }
 
         /// <summary>
+        /// STREAM route (see StreamModeRules for eligibility): open the Tier2 source, then disable
+        /// triggers → TRUNCATE → SqlBulkCopy straight from the source → enable triggers →
+        /// sequence update (not for System tables). The enabled nonclustered indexes are disabled
+        /// for the load and rebuilt afterwards in every outcome (AxDbDataService.StreamInsertAsync).
+        /// The source is a Tier2ChunkedReader (RecId
+        /// keyset chunks of StreamChunkSql.ChunkSize rows, resumes after transient Tier2
+        /// connection errors without interrupting the AxDB bulk insert) whenever
+        /// StreamChunkSql.Build can chunk the table; otherwise one long reader with the normal
+        /// fetch SQL (no resume), with the reason logged. Rows are never
+        /// collected in a DataTable (CachedData stays null), so memory stays flat whatever the
+        /// table size. A StreamingDataReader in between tracks row count, MIN/MAX(RecId) and
+        /// MAX(SysRowVersion), which replace the values the in-memory routes compute from
+        /// CachedData: saved timestamps (Tier2 = MAX streamed SysRowVersion, AxDB = current
+        /// MAX) or, without SysRowVersion, MaxRecId - exactly as the standard route saves them.
+        /// No transaction (as the in-memory bulk insert): a failure leaves a partial table, and
+        /// the retry starts with the TRUNCATE again.
+        /// </summary>
+        private async Task ProcessTableStreamModeAsync(TableInfo table, string reason, CancellationToken cancellationToken)
+        {
+            bool isSystem = table.StrategyType == CopyStrategyType.System;
+            IDisposable? source = null;
+            Tier2ChunkedReader? chunked = null;
+            Tier2DataService.StreamSource? single = null;
+            StreamingDataReader? tracker = null;
+
+            try
+            {
+                // STAGE 1: OPEN THE TIER2 READER (nothing in AxDB is touched until it is open,
+                // so a broken query never leaves a truncated table behind)
+                ReleaseTableMemory(table);
+                table.Status = TableStatus.Fetching;
+                table.Error = string.Empty;
+                table.ComparisonUsed = false;
+                table.CompareTimeSeconds = 0;
+                OnTablesUpdated();
+
+                _logger($"[{table.TableName}] Route STREAM: {reason}");
+                var plan = StreamChunkSql.Build(table);
+                if (plan.Chunked)
+                {
+                    _logger($"[{table.TableName}] STREAM: TRUNCATE, then Tier2 RecId chunks of {StreamChunkSql.ChunkSize:N0} rows → SqlBulkCopy row by row " +
+                            $"(not loaded into memory; a lost Tier2 connection resumes after the last copied RecId, max {StreamChunkSql.MaxResumeRetries} times)");
+                }
+                else
+                {
+                    _logger($"[{table.TableName}] STREAM: TRUNCATE, then ONE Tier2 reader → SqlBulkCopy row by row (not chunked: {plan.FallbackReason}; " +
+                            "a lost Tier2 connection fails the table)");
+                }
+
+                var openStopwatch = Stopwatch.StartNew();
+                IDataReader sourceReader;
+                if (plan.Chunked)
+                {
+                    chunked = await _tier2Service.OpenChunkedStreamReaderAsync(table.TableName, plan, cancellationToken);
+                    source = chunked;
+                    sourceReader = chunked;
+                }
+                else
+                {
+                    single = await _tier2Service.OpenStreamReaderAsync(table.TableName, table.FetchSql, cancellationToken);
+                    source = single;
+                    sourceReader = single.Reader;
+                }
+                openStopwatch.Stop();
+                tracker = new StreamingDataReader(sourceReader, cancellationToken);
+                _logger($"[{table.TableName}] STREAM: Tier2 reader open in {openStopwatch.Elapsed.TotalSeconds:F2}s" +
+                        (single != null ? $" ({single.Behavior})" : ""));
+
+                // STAGE 2: TRUNCATE + STREAMED BULK INSERT (+ sequence)
+                table.Status = TableStatus.Inserting;
+                table.DisableIndexesThreshold = _config.DisableIndexesThreshold;
+                OnTablesUpdated();
+
+                var copyStopwatch = Stopwatch.StartNew();
+                var progressTracker = tracker;
+                var load = await _axDbService.StreamInsertAsync(
+                    table,
+                    tracker,
+                    updateSequence: !isSystem,
+                    rowsCopied =>
+                    {
+                        double seconds = copyStopwatch.Elapsed.TotalSeconds;
+                        double mb = progressTracker.ApproxBytes / 1_000_000d;
+                        table.RecordsFetched = (int)Math.Min(rowsCopied, int.MaxValue);
+                        _logger($"[{table.TableName}] STREAM: {rowsCopied:N0} rows copied, ~{mb:N0} MB in {seconds:F0}s " +
+                                $"({(seconds > 0 ? mb / seconds : 0):F1} MB/s)");
+                    },
+                    cancellationToken);
+                copyStopwatch.Stop();
+                if (single != null)
+                    single.Completed = true;
+
+                // Split the bulk copy time: time inside the Tier2 reader counts as Fetch
+                decimal readSeconds = (decimal)tracker.ReadTime.TotalSeconds;
+                table.FetchTimeSeconds = (decimal)openStopwatch.Elapsed.TotalSeconds + readSeconds;
+                table.InsertTimeSeconds = Math.Max(0m, table.InsertTimeSeconds - readSeconds);
+
+                long rows = tracker.RowCount;
+                table.RecordsFetched = (int)Math.Min(rows, int.MaxValue);
+                table.RecordsToCopy = rows;
+                table.MinRecId = tracker.MinRecId ?? 0;
+                if (!isSystem)
+                {
+                    long recordsForCalculation = Math.Min(rows, table.Tier2RowCount);
+                    table.EstimatedSizeMB = table.BytesPerRow > 0 && recordsForCalculation > 0
+                        ? (decimal)table.BytesPerRow * recordsForCalculation / 1_000_000m
+                        : 0;
+                }
+
+                // MB/s over the load itself; TRUNCATE and index disable/rebuild reported separately
+                double totalSeconds = Math.Max(0, copyStopwatch.Elapsed.TotalSeconds - (double)table.DeleteTimeSeconds - load.DisableSeconds - load.RebuildSeconds);
+                double totalMb = tracker.ApproxBytes / 1_000_000d;
+                _logger($"[{table.TableName}] STREAM: {rows:N0} rows, ~{totalMb:N0} MB loaded in {totalSeconds:F2}s " +
+                        $"({(totalSeconds > 0 ? totalMb / totalSeconds : 0):F1} MB/s, {(totalSeconds > 0 ? rows / totalSeconds : 0):N0} rows/s)" +
+                        (chunked != null ? $", {chunked.ChunksOpened:N0} Tier2 chunk queries, {chunked.Resumes} resume(s)" : ", single reader") +
+                        $"; indexes: {load.IndexesDisabled + load.IndexesPreDisabled} disabled during the load, rebuilt in {load.RebuildSeconds:F2}s" +
+                        (load.IndexesKeptForForeignKeys > 0 ? $", {load.IndexesKeptForForeignKeys} kept enabled (FK)" : "") +
+                        (load.IndexesLeftDisabled > 0 ? $", {load.IndexesLeftDisabled} left disabled (D365)" : ""));
+
+                // STAGE 3: SAVED VALUES (same as the standard route; System tables have none)
+                if (!isSystem)
+                {
+                    bool hasSysRowVersion = table.CopyableFields.Any(f => f.Equals("SYSROWVERSION", StringComparison.OrdinalIgnoreCase));
+                    if (hasSysRowVersion)
+                    {
+                        try
+                        {
+                            byte[]? tier2MaxTs = tracker.MaxRowVersion;
+
+                            using var connection = new SqlConnection(_axDbService.GetConnectionString());
+                            await connection.OpenAsync(cancellationToken);
+                            byte[]? axdbMaxTs = await _axDbService.GetMaxTimestampAsync(table.TableName, connection, null, cancellationToken);
+
+                            if (tier2MaxTs != null && axdbMaxTs != null)
+                            {
+                                _timestampManager.SetTimestamps(table.TableName, tier2MaxTs, axdbMaxTs);
+                                _logger($"[{table.TableName}] Timestamps saved: Tier2={TimestampHelper.ToHexString(tier2MaxTs)}, AxDB={TimestampHelper.ToHexString(axdbMaxTs)}");
+                                _timestampManager.SaveToConfig(_config);
+                                OnTimestampsUpdated(); // Trigger auto-save to disk
+                            }
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            _logger($"[{table.TableName}] Warning: Could not save timestamps: {ex.Message}");
+                        }
+                    }
+                    else if (tracker.MaxRecId is long maxRecId && maxRecId > 0)
+                    {
+                        _maxRecIdManager.SetMaxRecId(table.TableName, maxRecId);
+                        _maxRecIdManager.SaveToConfig(_config);
+                        OnMaxRecIdsUpdated();
+                        _logger($"[{table.TableName}] MaxRecId saved for fallback mode optimization: {maxRecId}");
+                    }
+                }
+
+                table.Status = TableStatus.Inserted;
+                table.Error = string.Empty;
+
+                var totalTime = table.FetchTimeSeconds + table.DeleteTimeSeconds + table.InsertTimeSeconds;
+                _logger($"Completed {table.TableName} (STREAM): Total time {totalTime:F2}s (Fetch/Tier2 read: {table.FetchTimeSeconds:F2}s, " +
+                        $"Truncate: {table.DeleteTimeSeconds:F2}s, Insert: {table.InsertTimeSeconds:F2}s)");
+            }
+            catch (Exception ex) when (ex is OperationCanceledException || cancellationToken.IsCancellationRequested)
+            {
+                // SqlBulkCopy / SqlClient can surface a cancel as SqlException or InvalidOperationException
+                table.Status = TableStatus.FetchError;
+                table.Error = "Cancelled";
+                _logger($"Cancelled {table.TableName} (STREAM - the AxDB table may be partially filled; the retry truncates it first)");
+                if (ex is OperationCanceledException)
+                    throw;
+                throw new OperationCanceledException("Cancelled", ex, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                var sourceError = tracker?.SourceException;
+                if (ex is AxDbDataService.IndexRebuildException)
+                {
+                    // An index disabled for the load could not be rebuilt: the message names
+                    // the index and the SQL to fix it
+                    table.Status = TableStatus.InsertError;
+                    table.Error = ex.Message;
+                }
+                else
+                {
+                    table.Status = table.Status == TableStatus.Fetching || sourceError != null
+                        ? TableStatus.FetchError
+                        : TableStatus.InsertError;
+                    table.Error = (sourceError ?? ex).Message;
+                }
+                _logger($"ERROR processing {table.TableName} (STREAM, {table.Status}): {table.Error}" +
+                        (table.Status == TableStatus.InsertError || sourceError != null
+                            ? " - the AxDB table may be partially filled; the retry truncates it first"
+                            : ""));
+            }
+            finally
+            {
+                source?.Dispose();
+            }
+        }
+
+        /// <summary>
         /// Process a single table: fetch → insert → clear memory
         /// </summary>
         private async Task ProcessSingleTableAsync(TableInfo table, CancellationToken cancellationToken)
@@ -1703,10 +1904,25 @@ namespace DBSyncTool.Services
 
             try
             {
+                // STREAM: large tables whose AxDB content ends up exactly the fetched set anyway
+                // (System, TRUNCATE, whole-table RecId copy without saved timestamps) are piped
+                // from the Tier2 reader into SqlBulkCopy instead of being loaded into memory.
+                // StreamModeRules never selects optimized-mode tables.
+                bool stream = StreamModeRules.ShouldStream(table, out string streamReason);
+
                 // System tables: always full TRUNCATE + insert, no SQLDICTIONARY/RecId/sequence logic
                 if (table.StrategyType == CopyStrategyType.System)
                 {
-                    await ProcessTableSystemModeAsync(table, cancellationToken);
+                    if (stream)
+                        await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
+                    else
+                        await ProcessTableSystemModeAsync(table, cancellationToken);
+                    return;
+                }
+
+                if (stream)
+                {
+                    await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
                     return;
                 }
 

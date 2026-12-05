@@ -91,6 +91,10 @@ namespace DBSyncTool.Models
                 else if (NoTruncate)
                     parts.Add("NO-TRUNC");
 
+                // Large table that will be piped Tier2 reader → SqlBulkCopy (STREAM route)
+                if (Helpers.StreamModeRules.ShouldStream(this))
+                    parts.Add("STREAM");
+
                 return string.Join(" ", parts);
             }
         }
