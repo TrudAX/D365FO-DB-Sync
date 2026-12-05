@@ -1912,6 +1912,33 @@ namespace DBSyncTool.Services
         }
 
         /// <summary>
+        /// Row count of every user table in AxDB (one query on sys.dm_db_partition_stats), keyed
+        /// by table name (case-insensitive). Used as the size proxy for SQL-filter estimates.
+        /// </summary>
+        public async Task<Dictionary<string, long>> GetTableRowCountsAsync(CancellationToken cancellationToken)
+        {
+            const string sql = @"
+                SELECT o.name, SUM(s.row_count)
+                FROM sys.dm_db_partition_stats s
+                INNER JOIN sys.objects o ON o.object_id = s.object_id
+                WHERE o.type = 'U' AND s.index_id IN (0, 1)
+                GROUP BY o.name";
+
+            var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+            using var connection = new SqlConnection(_connectionString);
+            using var command = new SqlCommand(sql, connection);
+            command.CommandTimeout = _connectionSettings.CommandTimeout;
+
+            await connection.OpenAsync(cancellationToken);
+            using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                result[reader.GetString(0)] = Convert.ToInt64(reader.GetValue(1));
+
+            return result;
+        }
+
+        /// <summary>
         /// Gets set of table names that have at least 1 row in AxDB (fast DMV-based query)
         /// </summary>
         public async Task<HashSet<string>> GetNonEmptyTableNamesAsync(CancellationToken cancellationToken)

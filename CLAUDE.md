@@ -191,6 +191,7 @@ By default, the system matches the last X records between AxDB and Tier2. For so
 - Subsequent runs use INCREMENTAL mode optimization (much faster)
 - Use **Get SQL** (right-click menu) to preview operations before execution
 - Tables are processed in parallel (default: 10 workers, configurable)
+- **Auto retry failed** (Other Settings) re-runs **Process Tables** automatically after a failure (failed + not-yet-started tables) — see [Auto Retry Failed](#auto-retry-failed)
 
 ## Architecture
 
@@ -286,7 +287,7 @@ The in-memory routes load the whole fetch into a DataTable (`TableInfo.CachedDat
 **Flow** (`ProcessTableStreamModeAsync` → `Tier2DataService.OpenChunkedStreamReaderAsync` (`Tier2ChunkedReader`) or, when not chunkable, `OpenStreamReaderAsync` + `AxDbDataService.StreamInsertAsync`):
 1. Open the Tier2 source — normally **chunked** (see below), otherwise one long reader with the normal `FetchSql`. `CommandBehavior.SequentialAccess`, Tier2 `CommandTimeout` per query (per network read, like `DataAdapter.Fill`), cancellation token → `SqlCommand.Cancel`. The first query runs **before** AxDB is touched, so a broken query never leaves a truncated table.
 2. `Helpers/StreamingDataReader` wraps the source: each row is read once with `GetValues` into a reused buffer (so SequentialAccess works although SqlBulkCopy reads in destination column order) and tracks row count, MIN/MAX(RecId), MAX(SysRowVersion) (`TimestampHelper.CompareTimestamp`), approximate bytes and the time spent in Tier2 reads; a Tier2 read error is remembered so the status becomes `FetchError` instead of `InsertError`.
-3. AxDB: disable triggers → `TruncateWithFallbackAsync` (DELETE if FK/view-referenced) → **disable the nonclustered indexes** (see below) → `SqlBulkCopy` (TableLock, BatchSize 10,000, column mappings by name, BulkCopyTimeout 0, EnableStreaming, NotifyAfter 1,000,000 → progress log line) → **rebuild them** → enable triggers → `UpdateSequenceAsync` (not for System tables). Index rebuild and trigger re-enable run in every outcome (see below). **No transaction**, like the in-memory bulk insert: every 10,000-row batch commits, so a failure/cancel leaves a partially filled table; the table is `FetchError`/`InsertError`/"Cancelled" and the retry (Process Tables re-queue, Retry Failed, Process Selected) simply runs STREAM again, starting with the TRUNCATE.
+3. AxDB: disable triggers → `TruncateWithFallbackAsync` (DELETE if FK/view-referenced) → **disable the nonclustered indexes** (see below) → `SqlBulkCopy` (TableLock, BatchSize 10,000, column mappings by name, BulkCopyTimeout 0, EnableStreaming, NotifyAfter 1,000,000 → progress log line) → **rebuild them** → enable triggers → `UpdateSequenceAsync` (not for System tables). Index rebuild and trigger re-enable run in every outcome (see below). **No transaction**, like the in-memory bulk insert: every 10,000-row batch commits, so a failure/cancel leaves a partially filled table; the table is `FetchError`/`InsertError`/"Cancelled" and the retry (Process Tables re-queue, Auto retry, Retry Failed, Process Selected) simply runs STREAM again, starting with the TRUNCATE.
 4. Saved values exactly like the standard route: SysRowVersion column → Tier2 timestamp = MAX streamed SysRowVersion, AxDB timestamp = AxDB `MAX(SysRowVersion)` (`TimestampsUpdated` → auto-save); no SysRowVersion → MaxRecId = MAX streamed RecId (`MaxRecIdsUpdated`). System tables save nothing. With timestamps saved, the next run is optimized (INCREMENTAL) and no longer streams unless `-truncate` / Force truncate mode is set.
 5. `RecordsFetched` / `RecordsToCopy` = streamed rows, `MinRecId`, `EstimatedSizeMB` recomputed (as standard); timing: Fetch = reader open + time inside Tier2 reads, Delete = TRUNCATE, Insert = bulk copy minus Tier2 read time + sequence. `CachedData` stays null.
 - Log: `Route STREAM: <reason>`, reader open time, a progress line every 1,000,000 rows (rows, ~MB, MB/s) and a final line (rows, MB, MB/s, rows/s).
@@ -407,6 +408,16 @@ always connects to AxDB (one catalog query), not only when breadcrumb files exis
 the table would also rebuild its own leftovers by itself, but any other route would load into the
 table with them disabled — hence the block.
 
+### Auto Retry Failed
+
+The **Auto retry failed** checkbox (Tables tab → **Other Settings**, `AppConfiguration.AutoRetryFailed`, default off) re-runs **Process Tables** automatically when an operation ends with failed tables: failed tables and the tables the auto-stop on first failure never started are processed with the current settings (see [Re-applying Settings on Process Tables](#re-applying-settings-on-process-tables)); already inserted tables are not copied again.
+
+- Only after **Process Tables**, **Run All** and **Retry Failed** (they call `ExecuteOperationAsync(..., autoRetryFailed: true)`); never after Discover Tables or Process Selected.
+- `MainForm.AutoRetryFailedTablesAsync` runs inside `ExecuteOperationAsync`'s `try`, right after the operation, so the run stays "executing" (Stop enabled, other buttons disabled). Each attempt does what the Process Tables button does: the duplicate strategy line check (`GetStrategyDuplicates`; on duplicates the auto retry is logged and stopped, no dialog), `SaveConfigurationFromUI()` (after `RefreshTimestampUI()`, so saved values written by the run are not overwritten by stale textboxes), `CopyOrchestrator.ProcessTablesAsync()`, then drops `Inserted` tables from `_pendingStrategyClears`.
+- **Bounded**: at most `MaxAutoRetries` (3) attempts per user-started operation; stops early when an attempt makes no progress (same set of failed tables **and** no new `Inserted` table). Each attempt and the stop reason are logged (`Auto retry 1/3: N failed table(s) - ...`); if failed or `Pending` tables remain afterwards, a final line lists them.
+- **User Stop is never auto-retried**: the auto-stop on first failure and the Stop button both cancel the orchestrator's token and leave `FetchError` / "Cancelled" rows, so `BtnStop_Click` sets `_userStopRequested` (reset at the start of every operation); the loop checks it before the first and after every attempt.
+- **Post-transfer actions** run in `ExecuteOperationAsync`'s `finally`, i.e. once, after the last automatic retry, with unchanged conditions (all tables `Inserted`/`Excluded`).
+
 ### Strategy Changes vs Saved Values
 
 Saved values (SysRowVersion timestamps + MaxRecId, **Saved Values** tab) put a table into INCREMENTAL mode, which fetches only rows newer than the stored timestamp. A strategy edit that *widens* the fetch (for example raising the record count) would therefore not be applied on the next run — but an edit that narrows it works fine with the saved values, so they are never cleared without asking. `Helpers/SavedValuesHelper.cs` implements the detection:
@@ -477,6 +488,7 @@ Critical optimization in `Models/SqlDictionaryCache.cs`:
 - `DisableIndexesThreshold`: rows needed before nonclustered indexes are disabled for a TRUNCATE-mode load (default: 50000, 0 = off) — see [Index Handling on TRUNCATE-Mode Loads](#index-handling-on-truncate-mode-loads)
 - Saved values storage — newline-separated `TABLENAME,value` entries, **comma**-separated (not pipe), table name uppercased: `Tier2Timestamps` and `AxDBTimestamps` hold `TABLENAME,0xHEXVALUE`, `MaxTransferredRecIds` holds `TABLENAME,12345`. Written by `TimestampManager.FormatTimestampText` / `MaxRecIdManager.FormatMaxRecIdText` and parsed back by their `Parse*` counterparts; `SavedValuesHelper` splits on the same comma when clearing a table's values
 - `TruncateThresholdPercent` controls INCREMENTAL vs TRUNCATE mode decision (default: 40)
+- `AutoRetryFailed`: automatic bounded re-run of Process Tables after Process Tables / Run All / Retry Failed ends with failed tables (default: false)
 - `PowerShellScriptPath`: Path to .ps1 script executed after backup
 - `PowerShellAutoExecute`: Whether to auto-run PowerShell script after successful backup
 - `LastBackupPath`: Resolved path from last successful backup (persisted for manual PowerShell execution)
@@ -771,13 +783,15 @@ Used for tables without SysRowVersion OR when optimization not available:
 
 **UI-specific modifications:**
 - MainForm uses TabControl with five tabs: "Tables" (static), "Connection-{Alias}" (dynamic), "System" (system tables copy — checkbox + list + Init button), "Saved Values" (timestamps/RecIds), "Post-Transfer Actions" (SQL scripts, backup, PowerShell)
-- Post-transfer execution chain: SQL scripts → Database Backup → PowerShell script (each step conditional on previous success)
+- Post-transfer execution chain: SQL scripts → Database Backup → PowerShell script (each step conditional on previous success); runs from `ExecuteOperationAsync`'s `finally`, after any automatic retries
+- Other Settings group (`grpCol4`): Records to copy, **Force truncate mode**, **Auto retry failed** (see [Auto Retry Failed](#auto-retry-failed)), **Execute Post-Transfer Actions**
 - DataGridView bound to `List<TableInfo>` via events from CopyOrchestrator
 - Copy strategy group buttons: **Sort** (sort strategies + save) and **Clear Saved** (clear saved values for selected strategy lines — see [Strategy Changes vs Saved Values](#strategy-changes-vs-saved-values))
 - The **Per-Table Strategy (?)** label is clickable: hovering shows the help as a tooltip, clicking opens the same text in a resizable, scrollable, copyable window (`MainForm.LblStrategyOverrides_Click`). Both read the single `MainForm.StrategyHelpText` constant in `MainForm.Designer.cs` — edit the help there and both stay in sync
 - Help text under "AxDB Backup After Transfer" is a read-only borderless TextBox (`txtBackupDatabaseHelp`), not a Label, so the example path can be selected and copied — same pattern as `txtLastBackupPath`
 - Context menu items: "Copy Table Name" and "Get SQL"
 - Error column truncates to 50 chars, full error in tooltip
+- **Est Size(MB)** before the fetch comes from `Helpers/SizeEstimate.cs` (Discover Tables and `ApplyStrategyToTable`): RecId strategies and SQL using `@recordCount` → `MIN(records to copy, Tier2 rows) × BytesPerRow`; a SQL filter without `@recordCount` has unknown selectivity → the AxDB row count (`TableInfo.AxDbRowCount`, one `GetTableRowCountsAsync` query in Discover) when the table is in sync (optimized mode), else **unknown**: `EstimatedSizeUnknown` → grid shows `?`, excluded from the "MB to copy" total, which notes "+N SQL-filtered table(s) of unknown size". Setting `EstimatedSizeMB` (e.g. with the fetched size) clears the flag.
 - Action buttons enabled/disabled based on execution state via event handlers
 - Fields to Exclude configured on Connection tab (next to System Excluded Tables)
 - **Execution Settings** on the Connection tab holds Parallel Workers and *Disable indexes over N records* plus the **Rebuild Indexes** button; the button is the only operation that is not blocked by `CheckDisabledIndexesAsync`

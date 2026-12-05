@@ -134,6 +134,12 @@ namespace DBSyncTool.Services
                 var combinedExclusions = CombineExclusionPatterns(_config.TablesToExclude, _config.SystemExcludedTables);
                 var exclusionPatterns = GetPatterns(combinedExclusions);
 
+                // AxDB row counts: size proxy for SQL-filter estimates of tables already in sync
+                // (see SizeEstimate). One cheap query, only when SQL strategies exist.
+                Dictionary<string, long>? axDbRowCounts = null;
+                if (strategyOverrides.Values.Any(s => s.StrategyType == CopyStrategyType.Sql))
+                    axDbRowCounts = await _axDbService.GetTableRowCountsAsync(cancellationToken);
+
                 var excludedFields = GetExcludedFieldsMap(_config.FieldsToExclude);
 
                 int skipped = 0;
@@ -249,12 +255,6 @@ namespace DBSyncTool.Services
                         _ => _config.DefaultRecordCount  // Fallback
                     };
 
-                    // Calculate estimated size in MB using minimum of RecordsToCopy and Tier2RowCount
-                    long recordsForCalculation = Math.Min(recordsToCopy, rowCount);
-                    decimal estimatedSizeMB = bytesPerRow > 0 && recordsForCalculation > 0
-                        ? (decimal)bytesPerRow * recordsForCalculation / 1_000_000m
-                        : 0;
-
                     // Check if optimized mode can be used (SysRowVersion optimization)
                     bool hasSysRowVersion = copyableFields
                         .Any(f => f.Equals("SYSROWVERSION", StringComparison.OrdinalIgnoreCase));
@@ -263,6 +263,11 @@ namespace DBSyncTool.Services
                     byte[]? axdbTs = _timestampManager.GetAxDBTimestamp(tableName);
 
                     bool useOptimizedMode = hasSysRowVersion && tier2Ts != null && axdbTs != null;
+
+                    // SQL filters: unknown size (or AxDB count when in sync) instead of the whole Tier2 table
+                    long? axDbRows = axDbRowCounts != null && axDbRowCounts.TryGetValue(tableName, out var axCount) ? axCount : null;
+                    decimal? sizeEstimate = SizeEstimate.EstimateMB(strategy.StrategyType, strategy.SqlTemplate,
+                        recordsToCopy, rowCount, bytesPerRow, axDbRows, useOptimizedMode);
 
                     // Create TableInfo
                     var tableInfo = new TableInfo
@@ -279,7 +284,9 @@ namespace DBSyncTool.Services
                         Tier2SizeGB = sizeGB,
                         BytesPerRow = bytesPerRow,
                         RecordsToCopy = recordsToCopy,
-                        EstimatedSizeMB = estimatedSizeMB,
+                        EstimatedSizeMB = sizeEstimate ?? 0,
+                        EstimatedSizeUnknown = sizeEstimate == null,   // after EstimatedSizeMB (its setter clears the flag)
+                        AxDbRowCount = axDbRows,
                         FetchSql = fetchSql,
                         CopyableFields = copyableFields,
                         Status = TableStatus.Pending,
@@ -347,11 +354,18 @@ namespace DBSyncTool.Services
                     }
                 }
 
-                // Calculate total estimated size
-                decimal totalEstimatedMB = _tables.Sum(t => t.EstimatedSizeMB);
+                // Calculate total estimated size (tables with an unknown size - SQL filters - are not in it)
+                decimal totalEstimatedMB;
+                int unknownSize;
+                lock (_tablesLock)
+                {
+                    totalEstimatedMB = _tables.Where(t => t.Status != TableStatus.Excluded).Sum(t => t.EstimatedSizeMB);
+                    unknownSize = _tables.Count(t => t.Status != TableStatus.Excluded && t.EstimatedSizeUnknown);
+                }
+                string unknownNote = unknownSize > 0 ? $" (+{unknownSize} SQL-filtered table(s) of unknown size)" : "";
 
-                _logger($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy");
-                OnStatusUpdated($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy");
+                _logger($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy{unknownNote}");
+                OnStatusUpdated($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy{unknownNote}");
                 OnTablesUpdated();
             }
             catch (OperationCanceledException)
@@ -472,7 +486,13 @@ namespace DBSyncTool.Services
                 int failed = 0;
 
                 // Pre-calculate total MB for progress estimation (avoid O(n²) LINQ inside loop)
-                decimal totalMB = pendingTables.Sum(t => t.EstimatedSizeMB);
+                // Each table's estimate is captured now: processing replaces EstimatedSizeMB with
+                // the size actually fetched (e.g. a SQL strategy estimated from the default record
+                // count), so summing the live value on completion could exceed totalMB and turn
+                // the remaining time negative.
+                // (TableInfo has no Equals override, so the key compares by reference)
+                var estimateAtStartMB = pendingTables.ToDictionary(t => t, t => t.EstimatedSizeMB);
+                decimal totalMB = estimateAtStartMB.Values.Sum();
                 long completedMB = 0;  // Use Interlocked for thread-safe updates
 
                 // Use explicit worker pattern with ConcurrentQueue for true N-way parallelism
@@ -492,7 +512,7 @@ namespace DBSyncTool.Services
                         if (table.Status == TableStatus.Inserted)
                         {
                             Interlocked.Increment(ref completed);
-                            Interlocked.Add(ref completedMB, (long)(table.EstimatedSizeMB * 100));
+                            Interlocked.Add(ref completedMB, (long)(estimateAtStartMB[table] * 100));
                         }
                         else
                         {
@@ -513,7 +533,7 @@ namespace DBSyncTool.Services
                         var elapsed = stopwatch.Elapsed;
                         var processedCount = completed + failed;
                         decimal mbProcessed = completedMB / 100m;
-                        decimal mbRemaining = totalMB - mbProcessed;
+                        decimal mbRemaining = Math.Max(0m, totalMB - mbProcessed);
 
                         // Calculate estimated time left based on transfer rate
                         string estimatedTimeStr = "";
@@ -746,12 +766,6 @@ namespace DBSyncTool.Services
                 _ => _config.DefaultRecordCount  // Fallback
             };
 
-            // Calculate estimated size in MB using minimum of RecordsToCopy and Tier2RowCount
-            long recordsForCalculation = Math.Min(recordsToCopy, table.Tier2RowCount);
-            decimal estimatedSizeMB = table.BytesPerRow > 0 && recordsForCalculation > 0
-                ? (decimal)table.BytesPerRow * recordsForCalculation / 1_000_000m
-                : 0;
-
             // Check if optimized mode can be used (from the saved values just loaded)
             bool hasSysRowVersion = table.CopyableFields
                 .Any(f => f.Equals("SYSROWVERSION", StringComparison.OrdinalIgnoreCase));
@@ -764,6 +778,11 @@ namespace DBSyncTool.Services
             // -notruncate exempts the table from the global "Force truncate mode"; an explicit
             // -truncate on the strategy line still forces TRUNCATE.
             bool useTruncate = strategy.UseTruncate || (_config.TruncateAllTables && !strategy.NoTruncate);
+
+            // Same estimate rule as Discover Tables (SQL filters: unknown or AxDB count when in sync);
+            // uses the AxDB row count captured during discovery - no database round-trip
+            decimal? sizeEstimate = SizeEstimate.EstimateMB(strategy.StrategyType, strategy.SqlTemplate,
+                recordsToCopy, table.Tier2RowCount, table.BytesPerRow, table.AxDbRowCount, useOptimizedMode);
 
             bool changed = table.StrategyType != strategy.StrategyType ||
                            table.RecIdCount != strategy.RecIdCount ||
@@ -781,7 +800,8 @@ namespace DBSyncTool.Services
             table.UseTruncate = useTruncate;
             table.NoTruncate = strategy.NoTruncate;
             table.RecordsToCopy = recordsToCopy;
-            table.EstimatedSizeMB = estimatedSizeMB;
+            table.EstimatedSizeMB = sizeEstimate ?? 0;
+            table.EstimatedSizeUnknown = sizeEstimate == null;   // after EstimatedSizeMB (its setter clears the flag)
             table.FetchSql = fetchSql;
             table.UseOptimizedMode = useOptimizedMode;
             table.StoredTier2Timestamp = tier2Ts;
@@ -2279,6 +2299,7 @@ namespace DBSyncTool.Services
 
         private string FormatTime(int totalSeconds)
         {
+            totalSeconds = Math.Max(0, totalSeconds);  // never show "-3:-14"
             int minutes = totalSeconds / 60;
             int seconds = totalSeconds % 60;
             return $"{minutes}:{seconds:D2}";

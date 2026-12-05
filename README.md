@@ -149,6 +149,7 @@ By default, the system matches the last X records between AxDB and Tier2. For so
 - First run may take longer as it performs delta comparison
 - Subsequent runs use INCREMENTAL mode optimization (much faster)
 - Tables are processed in parallel (default: 10 workers, configurable)
+- **Auto retry failed** (Other Settings) re-runs **Process Tables** automatically when a run ends with failed tables (at most 3 times, stops when a retry makes no progress, never after **Stop**)
 
 ### Step 7: Post-Transfer Actions (Optional)
 
@@ -196,6 +197,7 @@ Write-Host "Uploading $BackupFilePath..."
 - **Parallel Execution**: Configurable parallel workers (1-50) for concurrent table processing
 - **Streaming for Large Tables**: A table with 50,000+ rows or 100+ MB to copy whose AxDB content is replaced by the fetched rows anyway (whole-table RecId copy without saved values, `-truncate` / Force truncate mode, System tables) is streamed from Tier2 straight into AxDB (TRUNCATE + SqlBulkCopy from a data reader) instead of being loaded into memory, so memory stays flat even with several parallel workers on multi-GB tables. Tier2 is read in short RecId chunks of 200,000 rows; when Azure drops the connection or kills the session, the copy waits and resumes after the last copied RecId (up to 5 times per table) instead of starting the table over. Like the in-memory TRUNCATE-mode load, the AxDB table's nonclustered indexes (except those a foreign key needs) are disabled during the load and rebuilt afterwards when the table has at least **Disable indexes over N records** rows — also after an error or Stop; a unique index that finds duplicates is reported with the SQL to fix it. Each index the tool disables is marked with the extended property `DBSyncTool_DisabledForLoad` until it is rebuilt, so an interrupted run is finished by the next one, while indexes that D365 itself keeps disabled (switched-off configuration keys) are never touched. Shown as `STREAM` in the Strategy column and in **Get SQL**. Like every bulk insert it is not transactional: a table that finally fails is left partly filled and is truncated again on retry
 - **Columnstore Guard**: works around a SQL Server 2019 bug: a bulk insert into a table that has a nonclustered columnstore index *and* a nonclustered index on `SYSROWVERSION` (D365 creates both, e.g. on GENERALJOURNALACCOUNTENTRY, CUSTINVOICETRANS, the RETAILTRANSACTION* tables) fails with error 3624 and a stack dump, and the session is killed. Before every bulk insert into such a table the columnstore index is disabled and rebuilt afterwards (a few seconds for 500,000 rows), in every outcome. It is marked with the extended property `DBSyncTool_DisabledForLoad` while it is disabled, so the pre-run check and **Rebuild Indexes** cover it like the indexes of the in-memory TRUNCATE-mode load; in INCREMENTAL mode it runs inside the table's transaction, so a rollback re-enables it by itself
+- **Auto Retry Failed**: optional bounded re-run of **Process Tables** after a run with failed tables (failed and not-yet-started tables only; already inserted tables are not copied again)
 - **Delta Comparison**: Smart comparison using RECVERSION + datetime fields to skip unchanged records
 - **Post-Transfer Actions**: Configurable chain of actions after successful sync:
   - **SQL Scripts**: Run custom SQL commands (e.g., cleanup, index rebuild)
@@ -301,7 +303,7 @@ The first attempt of run A stopped after 2 minutes with error 3624 on GENERALJOU
 - **SQL Server memory**: with `max server memory` = 4 GB most inserts waited on page reads (`PAGEIOLATCH`); 8–12 GB on a 32 GB VM helps noticeably.
 - **Log flushes**: every batch commit waits on the transaction log (`WRITELOG`). `ALTER DATABASE AxDB SET DELAYED_DURABILITY = FORCED` for the duration of the copy made the inserts about 4–5× faster. Set it back to `DISABLED` afterwards.
 - **Parallel workers**: with streaming, 6 workers are safe on a 32 GB VM.
-- Pause Windows Update for the duration of a long run — a restart of SQL Server in the middle of the copy fails the tables that were running (**Process Tables** copies them again).
+- Pause Windows Update for the duration of a long run — a restart of SQL Server in the middle of the copy fails the tables that were running (**Auto retry failed** or **Process Tables** copies them again).
 
 ## Notes
 

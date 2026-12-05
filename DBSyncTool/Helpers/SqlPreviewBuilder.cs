@@ -170,7 +170,9 @@ namespace DBSyncTool.Helpers
             sql.AppendLine($"-- Mode:     {mode}");
             sql.AppendLine($"--           {reason}");
             sql.AppendLine("--");
-            sql.AppendLine($"-- Tier2 rows: {table.Tier2RowCount:N0}   Est size: {table.EstimatedSizeMB:N1} MB");
+            sql.AppendLine(table.EstimatedSizeUnknown
+                ? $"-- Tier2 rows: {table.Tier2RowCount:N0} (whole table)   Est size: unknown - SQL filter, known after the fetch"
+                : $"-- Tier2 rows: {table.Tier2RowCount:N0}   Est size: {table.EstimatedSizeMB:N1} MB");
 
             if (!isSystem)
             {
