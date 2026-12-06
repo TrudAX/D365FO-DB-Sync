@@ -110,6 +110,7 @@ namespace DBSyncTool
             lblDefaultRecordCount = new Label();
             nudDefaultRecordCount = new NumericUpDown();
             chkTruncateAll = new CheckBox();
+            chkAutoRetryFailed = new CheckBox();
             chkExecutePostTransferActions = new CheckBox();
             lblFieldsToExclude = new Label();
             txtFieldsToExclude = new TextBox();
@@ -448,10 +449,11 @@ namespace DBSyncTool
             grpCol4.Controls.Add(lblDefaultRecordCount);
             grpCol4.Controls.Add(nudDefaultRecordCount);
             grpCol4.Controls.Add(chkTruncateAll);
+            grpCol4.Controls.Add(chkAutoRetryFailed);
             grpCol4.Controls.Add(chkExecutePostTransferActions);
             grpCol4.Location = new Point(1045, 10);
             grpCol4.Name = "grpCol4";
-            grpCol4.Size = new Size(335, 125);
+            grpCol4.Size = new Size(335, 150);
             grpCol4.Text = "Other Settings";
 
             lblDefaultRecordCount.AutoSize = true;
@@ -459,7 +461,8 @@ namespace DBSyncTool
             lblDefaultRecordCount.Text = "Records to copy:";
 
             nudDefaultRecordCount.Location = new Point(140, 23);
-            nudDefaultRecordCount.Maximum = 10000000;
+            // High enough to copy whole tables (largest D365FO tables exceed 10M rows); TOP (n) accepts any int
+            nudDefaultRecordCount.Maximum = 2000000000;
             nudDefaultRecordCount.Minimum = 1;
             nudDefaultRecordCount.Name = "nudDefaultRecordCount";
             nudDefaultRecordCount.Size = new Size(100, 23);
@@ -473,8 +476,22 @@ namespace DBSyncTool
             ToolTip truncateTooltip = new ToolTip();
             truncateTooltip.SetToolTip(chkTruncateAll, "When checked, truncates all target tables before inserting data. Use this for the first run of this tool or when Source database was restored");
 
+            chkAutoRetryFailed.AutoSize = true;
+            chkAutoRetryFailed.Location = new Point(10, 80);
+            chkAutoRetryFailed.Name = "chkAutoRetryFailed";
+            chkAutoRetryFailed.Text = "Auto retry failed";
+            chkAutoRetryFailed.Checked = false;
+            ToolTip autoRetryTooltip = new ToolTip();
+            autoRetryTooltip.SetToolTip(chkAutoRetryFailed,
+                "When checked and Process Tables / Run All / Retry Failed ends with failed tables\n" +
+                "(incl. tables cancelled by the auto-stop on first failure), Process Tables is re-run\n" +
+                "automatically: failed and not-yet-started tables are processed with the current settings,\n" +
+                "already inserted tables are not copied again.\n" +
+                $"At most {MaxAutoRetries} automatic retries; stops early when a retry makes no progress.\n" +
+                "Not used after Stop, Discover Tables or Process Selected.");
+
             chkExecutePostTransferActions.AutoSize = true;
-            chkExecutePostTransferActions.Location = new Point(10, 80);
+            chkExecutePostTransferActions.Location = new Point(10, 105);
             chkExecutePostTransferActions.Name = "chkExecutePostTransferActions";
             chkExecutePostTransferActions.Text = "Execute Post-Transfer Actions";
             chkExecutePostTransferActions.Checked = false;
@@ -1350,6 +1367,7 @@ namespace DBSyncTool
         private Label lblDefaultRecordCount;
         private NumericUpDown nudDefaultRecordCount;
         private CheckBox chkTruncateAll;
+        private CheckBox chkAutoRetryFailed;
         private CheckBox chkExecutePostTransferActions;
         private Label lblFieldsToExclude;
         private TextBox txtFieldsToExclude;
