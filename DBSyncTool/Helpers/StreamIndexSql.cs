@@ -43,7 +43,9 @@ namespace DBSyncTool.Helpers
        CASE WHEN EXISTS (SELECT 1 FROM sys.extended_properties ep
                          WHERE ep.class = 7 AND ep.major_id = i.object_id AND ep.minor_id = i.index_id
                            AND ep.name = N'" + MarkerName + @"')
-            THEN 1 ELSE 0 END AS dbsynctool_marked
+            THEN 1 ELSE 0 END AS dbsynctool_marked,
+       CASE WHEN i.is_primary_key = 1 AND EXISTS (SELECT 1 FROM sys.change_tracking_tables ct WHERE ct.object_id = i.object_id)
+            THEN 1 ELSE 0 END AS change_tracking_pk
   FROM sys.indexes i
  WHERE i.object_id = OBJECT_ID(@Table) AND i.type = 2 AND i.is_hypothetical = 0
  ORDER BY i.index_id";

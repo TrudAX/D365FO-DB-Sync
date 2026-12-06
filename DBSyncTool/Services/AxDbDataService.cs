@@ -134,6 +134,9 @@ namespace DBSyncTool.Services
                       SELECT 1 FROM sys.foreign_keys fk
                       WHERE fk.referenced_object_id = i.object_id
                         AND fk.key_index_id = i.index_id)
+                  -- the PK index of a change-tracked table cannot be disabled
+                  AND NOT (i.is_primary_key = 1 AND EXISTS (
+                      SELECT 1 FROM sys.change_tracking_tables ct WHERE ct.object_id = i.object_id))
                 ORDER BY i.name";
 
             var names = new List<string>();
@@ -790,6 +793,7 @@ namespace DBSyncTool.Services
             var sw = Stopwatch.StartNew();
             var candidates = new List<StreamIndex>();
             var keptForFk = new List<string>();
+            var keptForChangeTracking = new List<string>();
             var leftovers = new List<string>();
             var d365Disabled = new List<string>();
             var staleMarkers = new List<string>();
@@ -805,6 +809,9 @@ namespace DBSyncTool.Services
                     bool disabled = reader.GetBoolean(1);
                     bool fkReferenced = reader.GetInt32(3) == 1;
                     bool marked = reader.GetInt32(5) == 1;
+                    // SQL Server refuses to disable the primary key index of a change-tracked
+                    // table (change tracking needs the PK constraint) - keep it enabled
+                    bool changeTrackingPk = reader.GetInt32(6) == 1;
 
                     if (disabled && marked)
                     {
@@ -821,6 +828,8 @@ namespace DBSyncTool.Services
                             staleMarkers.Add(index.Name);
                         if (fkReferenced)
                             keptForFk.Add(index.Name);
+                        else if (changeTrackingPk)
+                            keptForChangeTracking.Add(index.Name);
                         else
                             candidates.Add(index);
                     }
@@ -833,6 +842,8 @@ namespace DBSyncTool.Services
                 _logger($"[AxDB] {tableName}: left disabled (not disabled by DBSyncTool): {string.Join(", ", d365Disabled)}");
             if (keptForFk.Count > 0)
                 _logger($"[AxDB] {tableName}: kept enabled (referenced by a foreign key): {string.Join(", ", keptForFk)}");
+            if (keptForChangeTracking.Count > 0)
+                _logger($"[AxDB] {tableName}: kept enabled (primary key of a change-tracked table): {string.Join(", ", keptForChangeTracking)}");
 
             foreach (var name in staleMarkers)
             {
