@@ -26,6 +26,56 @@ namespace DBSyncTool.Services
         public event EventHandler? TimestampsUpdated;
         public event EventHandler? MaxRecIdsUpdated;
 
+        /// <summary>
+        /// Optional: true when the connection credentials should be replaced before the next
+        /// table starts (JIT credentials about to expire). Must be cheap and thread-safe.
+        /// </summary>
+        public Func<bool>? CredentialRenewalDue { get; set; }
+
+        /// <summary>
+        /// Optional: replaces the credentials in the configuration. Called by Process Tables /
+        /// Retry Failed between two tables while no table is in flight - a new JIT credential
+        /// revokes the previous login at once, open sessions included, so a table still running
+        /// would fail; afterwards both data services are rebuilt from the configuration. Must not
+        /// throw for a failed renewal.
+        /// </summary>
+        public Func<CancellationToken, Task>? RenewCredentialsAsync { get; set; }
+
+        private WorkerPauseGate _renewalGate = new();
+
+        /// <summary>
+        /// Next table for a worker, or null when the queue is empty. Before a table is handed
+        /// out, due credentials are renewed: new tables wait, all tables in flight finish (no time limit), the
+        /// credentials are replaced and the data services reconnect with them.
+        /// The caller must call _renewalGate.Exit() when the table is finished.
+        /// </summary>
+        private async Task<TableInfo?> NextTableAsync(ConcurrentQueue<TableInfo> queue, CancellationToken cancellationToken)
+        {
+            if (queue.IsEmpty)
+                return null;
+
+            await _renewalGate.EnterAsync(
+                () => RenewCredentialsAsync != null && CredentialRenewalDue?.Invoke() == true,
+                async ct =>
+                {
+                    await RenewCredentialsAsync!(ct);
+                    _tier2Service = new Tier2DataService(_config.Tier2Connection, _logger);
+                    _axDbService = new AxDbDataService(_config.AxDbConnection, _logger);
+                    _logger("Credential renewal finished - continuing with the next tables");
+                },
+                inFlight => _logger(inFlight > 0
+                    ? $"Credentials are due for renewal: no new table starts, waiting for {inFlight} running table(s) to finish " +
+                      "(a new JIT credential revokes the current one at once, so no table may be running)"
+                    : "Credentials are due for renewal: no table is running, renewing now"),
+                cancellationToken);
+
+            if (queue.TryDequeue(out var table))
+                return table;
+
+            _renewalGate.Exit();
+            return null;
+        }
+
         public CopyOrchestrator(AppConfiguration config, Action<string> logger)
         {
             _config = config;
@@ -460,6 +510,7 @@ namespace DBSyncTool.Services
                 _tier2Service = new Tier2DataService(_config.Tier2Connection, _logger);
                 // AxDB too: its credentials may have been replaced (e.g. new JIT credentials)
                 _axDbService = new AxDbDataService(_config.AxDbConnection, _logger);
+                _renewalGate = new WorkerPauseGate();
                 await ReapplyFiltersAndStrategiesAsync();
 
                 var pendingTables = _tables.Where(t => t.Status == TableStatus.Pending).ToList();
@@ -485,11 +536,18 @@ namespace DBSyncTool.Services
                 // Create exactly N worker tasks
                 var workerTasks = Enumerable.Range(0, _config.ParallelWorkers).Select(async workerId =>
                 {
-                    while (tableQueue.TryDequeue(out var table))
+                    while (await NextTableAsync(tableQueue, cancellationToken) is { } table)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
 
-                        await ProcessSingleTableAsync(table, cancellationToken);
+                            await ProcessSingleTableAsync(table, cancellationToken);
+                        }
+                        finally
+                        {
+                            _renewalGate.Exit();
+                        }
 
                         if (table.Status == TableStatus.Inserted)
                         {
@@ -578,6 +636,7 @@ namespace DBSyncTool.Services
                 _tier2Service = new Tier2DataService(_config.Tier2Connection, _logger);
                 // AxDB too: its credentials may have been replaced (e.g. new JIT credentials)
                 _axDbService = new AxDbDataService(_config.AxDbConnection, _logger);
+                _renewalGate = new WorkerPauseGate();
 
                 var failedTables = _tables
                     .Where(t => t.Status == TableStatus.FetchError ||
@@ -615,11 +674,18 @@ namespace DBSyncTool.Services
 
                 var workerTasks = Enumerable.Range(0, _config.ParallelWorkers).Select(async workerId =>
                 {
-                    while (tableQueue.TryDequeue(out var table))
+                    while (await NextTableAsync(tableQueue, cancellationToken) is { } table)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
 
-                        await ProcessSingleTableAsync(table, cancellationToken);
+                            await ProcessSingleTableAsync(table, cancellationToken);
+                        }
+                        finally
+                        {
+                            _renewalGate.Exit();
+                        }
 
                         if (table.Status == TableStatus.Inserted)
                         {

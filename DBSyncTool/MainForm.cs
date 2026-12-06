@@ -868,6 +868,7 @@ namespace DBSyncTool
                 SaveConfigurationFromUI();
                 UnsubscribeOrchestratorEvents();
                 _orchestrator = new CopyOrchestrator(_currentConfig, Log);
+                AttachJitRenewal(_orchestrator);
                 _orchestrator.TablesUpdated += Orchestrator_TablesUpdated;
                 _orchestrator.StatusUpdated += Orchestrator_StatusUpdated;
                 _orchestrator.TimestampsUpdated += Orchestrator_TimestampsUpdated;
@@ -1098,6 +1099,7 @@ namespace DBSyncTool
                 SaveConfigurationFromUI();
                 UnsubscribeOrchestratorEvents();
                 _orchestrator = new CopyOrchestrator(_currentConfig, Log);
+                AttachJitRenewal(_orchestrator);
                 _orchestrator.TablesUpdated += Orchestrator_TablesUpdated;
                 _orchestrator.StatusUpdated += Orchestrator_StatusUpdated;
                 _orchestrator.TimestampsUpdated += Orchestrator_TimestampsUpdated;

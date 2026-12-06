@@ -250,6 +250,36 @@ namespace DBSyncTool.Helpers
         public const int MinimumMinutesForLongRun = 60;
 
         /// <summary>
+        /// Remaining JIT validity (minutes) below which a running Process Tables / Retry Failed
+        /// replaces the credentials between two tables. All tables in flight finish first (a new
+        /// JIT credential revokes the previous login at once, open sessions included), so the
+        /// other workers idle until the longest running table is done.
+        /// </summary>
+        public const int RenewDuringRunBelowMinutes = 60;
+
+        /// <summary>
+        /// Minimum time between two renewal attempts for one connection: a failed attempt, or
+        /// credentials that are issued with less than the lead time, must not pause the run
+        /// before every table.
+        /// </summary>
+        public const int MinMinutesBetweenRenewals = 15;
+
+        /// <summary>
+        /// True when the JIT credentials of a connection should be renewed now, during a run:
+        /// they have a known expiry (null = not JIT / entered by hand), less than
+        /// <see cref="RenewDuringRunBelowMinutes"/> minutes are left (or they already expired),
+        /// and the last attempt is at least <see cref="MinMinutesBetweenRenewals"/> minutes ago.
+        /// </summary>
+        public static bool ShouldRenewDuringRun(DateTimeOffset? expiration, DateTimeOffset now, DateTimeOffset? lastAttempt)
+        {
+            if (!expiration.HasValue)
+                return false;
+            if (lastAttempt.HasValue && now - lastAttempt.Value < TimeSpan.FromMinutes(MinMinutesBetweenRenewals))
+                return false;
+            return expiration.Value - now < TimeSpan.FromMinutes(RenewDuringRunBelowMinutes);
+        }
+
+        /// <summary>
         /// Reason not to start an operation with these JIT credentials, or null when they are
         /// fine: they already expired (any operation), or less than
         /// <see cref="MinimumMinutesForLongRun"/> minutes are left for a long run.

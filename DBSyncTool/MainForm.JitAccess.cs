@@ -39,6 +39,22 @@ namespace DBSyncTool
             public string JitPassword { get; set; } = string.Empty;
             public int WarnedLevel { get; set; }                    // JitAccessHelper.ExpiryLevel already logged
 
+            // Automatic renewal during a run (read from worker threads, hence volatile / Ticks):
+            // a Request JIT succeeded in this application session, so a token is available
+            // without the browser; and when the last renewal was attempted
+            private volatile bool _signedInThisSession;
+            private long _lastRenewalAttemptTicks;
+            public bool SignedInThisSession { get => _signedInThisSession; set => _signedInThisSession = value; }
+            public DateTimeOffset? LastRenewalAttempt
+            {
+                get
+                {
+                    long ticks = Interlocked.Read(ref _lastRenewalAttemptTicks);
+                    return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
+                }
+                set => Interlocked.Exchange(ref _lastRenewalAttemptTicks, value?.UtcTicks ?? 0);
+            }
+
             public bool HasActiveJit =>
                 Expiration.HasValue && Username.Text == JitUsername && Password.Text == JitPassword;
         }
@@ -312,11 +328,23 @@ namespace DBSyncTool
         private bool ConfirmJitValidityForRun(bool longRun)
         {
             var now = DateTimeOffset.Now;
-            var risks = new[] { _jitTier2, _jitAxDb }
-                .Where(target => target.HasActiveJit)
-                .Select(target => JitAccessHelper.DescribeRunRisk(target.Name, target.Expiration!.Value, now, longRun))
-                .Where(risk => risk != null)
-                .ToList();
+            var risks = new List<string?>();
+            foreach (var target in new[] { _jitTier2, _jitAxDb }.Where(target => target.HasActiveJit))
+            {
+                var expiration = target.Expiration!.Value;
+                string? risk = JitAccessHelper.DescribeRunRisk(target.Name, expiration, now, longRun);
+                // A long run renews credentials that are still valid by itself (see
+                // RenewJitDuringRunAsync) - say so instead of asking
+                bool renewable = longRun && expiration > now && CanRenewJitDuringRun(target, target.EnvironmentUrl.Text);
+                if (longRun && expiration > now)
+                {
+                    Log(renewable
+                        ? $"[JIT] {target.Name}: credentials valid until {expiration.ToLocalTime():HH:mm} - renewed automatically during the run when less than {JitAccessHelper.RenewDuringRunBelowMinutes} min are left"
+                        : $"[JIT] {target.Name}: credentials valid until {expiration.ToLocalTime():HH:mm} - no automatic renewal during the run (needs the environment URL and a Request JIT in this application session)");
+                }
+                if (risk != null && !renewable)
+                    risks.Add(risk);
+            }
             if (risks.Count == 0)
                 return true;
 
@@ -410,6 +438,7 @@ namespace DBSyncTool
                 Log($"[JIT] {target.Name}: public IPv4 of this machine (firewall rule): {ip}");
 
                 var credentials = await JitAccessService.RequestAsync(environmentUrl, ip, target.Role, reason, Log, cts.Token);
+                target.SignedInThisSession = true;   // a run can now renew these credentials without the browser
 
                 target.ServerDatabase.Text = JitAccessHelper.BuildServerDatabase(credentials.Server, credentials.Database);
                 target.Username.Text = credentials.Username;
@@ -468,6 +497,152 @@ namespace DBSyncTool
                 UpdateJitButtonStates();
                 if (target.Status.Text.Length == 0)
                     UpdateJitCountdown();   // success: show the countdown in the status label
+            }
+        }
+
+        // ---- Automatic renewal during a run ----
+
+        /// <summary>
+        /// Lets Process Tables / Retry Failed of this orchestrator replace JIT credentials that
+        /// are about to expire: the orchestrator pauses between two tables (the tables in
+        /// flight finish first, because a new JIT credential revokes the previous login at once,
+        /// open sessions included),
+        /// calls <see cref="RenewJitDuringRunAsync"/> and reconnects with the new credentials.
+        /// </summary>
+        private void AttachJitRenewal(CopyOrchestrator orchestrator)
+        {
+            orchestrator.CredentialRenewalDue = () =>
+            {
+                var now = DateTimeOffset.Now;
+                return IsJitRenewalDue(_jitTier2, now) || IsJitRenewalDue(_jitAxDb, now);
+            };
+            orchestrator.RenewCredentialsAsync = RenewJitDuringRunAsync;
+        }
+
+        /// <summary>
+        /// Renewal without the browser is possible for a connection whose credentials came
+        /// from a Request JIT in this application session (so a sign-in token is cached) and
+        /// that has an environment URL.
+        /// </summary>
+        private static bool CanRenewJitDuringRun(JitTarget target, string environmentUrl) =>
+            target.SignedInThisSession && !string.IsNullOrWhiteSpace(environmentUrl);
+
+        /// <summary>
+        /// Called from worker threads: reads only the saved configuration (the operation saved
+        /// the form into it when it started; JitExpiration is null there for credentials that
+        /// were entered by hand), never a control.
+        /// </summary>
+        private bool IsJitRenewalDue(JitTarget target, DateTimeOffset now)
+        {
+            var saved = target.SavedSettings();
+            return CanRenewJitDuringRun(target, saved.EnvironmentUrl) &&
+                   JitAccessHelper.ShouldRenewDuringRun(saved.JitExpiration, now, target.LastRenewalAttempt);
+        }
+
+        /// <summary>
+        /// Requests new credentials for every connection that is due, silently (sign-in of this
+        /// session; the browser never opens during a run). Called by the orchestrator while no
+        /// table is in flight. Writes them to the configuration (the orchestrator rebuilds its
+        /// data services from it), the configuration file and the form, then waits until the
+        /// new login works. Never throws for a failed renewal: the run continues with the
+        /// credentials it has and the next attempt follows after
+        /// <see cref="JitAccessHelper.MinMinutesBetweenRenewals"/> minutes.
+        /// </summary>
+        private async Task RenewJitDuringRunAsync(CancellationToken cancellationToken)
+        {
+            foreach (var target in new[] { _jitTier2, _jitAxDb })
+            {
+                var now = DateTimeOffset.Now;
+                if (!IsJitRenewalDue(target, now))
+                    continue;
+                target.LastRenewalAttempt = now;
+
+                var saved = target.SavedSettings();
+                string validUntil = saved.JitExpiration!.Value.ToLocalTime().ToString("HH:mm");
+                try
+                {
+                    string? environmentUrl = JitAccessHelper.NormalizeEnvironmentUrl(saved.EnvironmentUrl, out string urlError);
+                    if (environmentUrl == null)
+                        throw new InvalidOperationException(urlError);
+
+                    Log("─────────────────────────────────────────────");
+                    Log($"[JIT] {target.Name}: credentials expire at {validUntil} - requesting new {target.Role} credentials from {environmentUrl} (automatic renewal, the run is paused)");
+
+                    string ip = await JitAccessService.GetPublicIpv4Async(cancellationToken);
+                    var credentials = await JitAccessService.RequestAsync(
+                        environmentUrl, ip, target.Role, $"DBSyncTool {target.Name} connection ({target.Role})",
+                        Log, cancellationToken, interactive: false);
+
+                    // From here on the old credentials no longer work: configuration first
+                    saved.ServerDatabase = JitAccessHelper.BuildServerDatabase(credentials.Server, credentials.Database);
+                    saved.Username = credentials.Username;
+                    saved.Password = credentials.Password;
+                    saved.JitExpiration = credentials.Expiration;
+                    try
+                    {
+                        _configManager.SaveConfiguration(_currentConfig);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"[JIT] {target.Name}: WARNING - the new credentials could not be saved to the configuration file ({ex.Message})");
+                    }
+                    RunOnUiThread(() =>
+                    {
+                        target.ServerDatabase.Text = saved.ServerDatabase;
+                        target.Username.Text = credentials.Username;
+                        target.Password.Text = credentials.Password;
+                        SetJitExpiration(target, credentials.Expiration, credentials.Username, credentials.Password, logWarnings: true);
+                    });
+
+                    string expiry = credentials.Expiration.HasValue
+                        ? credentials.Expiration.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+                        : "unknown";
+                    Log($"[JIT] {target.Name}: received new credentials - user {credentials.Username}, firewall IP " +
+                        $"{(credentials.IpAddress.Length > 0 ? credentials.IpAddress : ip)}, valid until {expiry} (local time)");
+
+                    var probeSettings = new ConnectionSettings
+                    {
+                        ServerDatabase = saved.ServerDatabase,
+                        Username = credentials.Username,
+                        Password = credentials.Password,
+                        ConnectionTimeout = Math.Max(saved.ConnectionTimeout, 15)
+                    };
+                    var (elapsed, lastError) = await JitAccessService.WaitUntilLoginWorksAsync(
+                        probeSettings, target.IsAzure, JitLoginMaxWait, JitLoginProbeInterval, Log, cancellationToken);
+                    Log(elapsed.HasValue
+                        ? $"[JIT] {target.Name}: login verified after {elapsed.Value.TotalSeconds:0}s - the run continues with the new credentials"
+                        : $"[JIT] {target.Name}: WARNING - login with the new credentials still fails after {JitLoginMaxWait.TotalMinutes:0} min ({lastError}); the run continues and may fail");
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;   // Stop / auto-stop
+                }
+                catch (JitAccessService.SignInRequiredException)
+                {
+                    target.SignedInThisSession = false;   // no further attempts in this run
+                    Log($"[JIT] {target.Name}: WARNING - automatic renewal needs a browser sign-in, which is not done during a run. " +
+                        $"The run continues with the current credentials (valid until {validUntil}); use Request JIT before the next run");
+                }
+                catch (Exception ex)
+                {
+                    Log($"[JIT] {target.Name}: WARNING - automatic renewal failed ({JitAccessHelper.FirstSentence(ex.Message)}). " +
+                        $"The run continues with the current credentials (valid until {validUntil}); next attempt in {JitAccessHelper.MinMinutesBetweenRenewals} min");
+                }
+            }
+        }
+
+        private void RunOnUiThread(Action action)
+        {
+            try
+            {
+                if (InvokeRequired)
+                    Invoke(action);
+                else
+                    action();
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                // The form is closing
             }
         }
     }

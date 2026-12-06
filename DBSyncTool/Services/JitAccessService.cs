@@ -93,29 +93,59 @@ namespace DBSyncTool.Services
             return null;
         }
 
-        private static TokenCredential GetCredential(string tenant) =>
-            Credentials.GetOrAdd(tenant, t => new InteractiveBrowserCredential(new InteractiveBrowserCredentialOptions
+        // DisableAutomaticAuthentication: GetToken never opens the browser by itself; it throws
+        // AuthenticationRequiredException instead, and the interactive request then calls
+        // AuthenticateAsync. This is what lets a renewal during a run stay silent.
+        private static InteractiveBrowserCredential GetCredential(string tenant) =>
+            (InteractiveBrowserCredential)Credentials.GetOrAdd(tenant, t => new InteractiveBrowserCredential(new InteractiveBrowserCredentialOptions
             {
-                TenantId = t
+                TenantId = t,
+                DisableAutomaticAuthentication = true
             }));
 
         /// <summary>
-        /// Requests new JIT credentials. May open the browser for the Microsoft Entra sign-in
-        /// (first call of the session per tenant). A new credential invalidates the user's
-        /// previous JIT credential for the same environment.
+        /// Thrown by a silent request (<c>interactive: false</c>) when a token is only available
+        /// through a browser sign-in: no sign-in in this application session yet, or it expired.
+        /// </summary>
+        public sealed class SignInRequiredException : Exception
+        {
+            public SignInRequiredException(Exception inner)
+                : base("A Microsoft Entra sign-in in the browser is required (no sign-in in this application session, or it expired).", inner) { }
+        }
+
+        /// <summary>
+        /// Requests new JIT credentials. With <paramref name="interactive"/> it may open the
+        /// browser for the Microsoft Entra sign-in (first call of the session per tenant);
+        /// without it (renewal during a run) only the sign-in of this session is used and a
+        /// <see cref="SignInRequiredException"/> is thrown when that is not enough.
+        /// A new credential invalidates the user's previous JIT credential for the same environment.
         /// </summary>
         public static async Task<JitCredentials> RequestAsync(
             string normalizedEnvironmentUrl, string clientIpAddress, string role, string reason,
-            Action<string> log, CancellationToken cancellationToken)
+            Action<string> log, CancellationToken cancellationToken, bool interactive = true)
         {
             string? tenant = await DiscoverTenantIdAsync(normalizedEnvironmentUrl, cancellationToken);
+            string how = interactive
+                ? "(the browser opens for the first request of the session)"
+                : "(silently, with the sign-in of this session)";
             log(tenant != null
-                ? $"[JIT] Environment tenant: {tenant} - signing in to this tenant (the browser opens for the first request of the session)"
-                : "[JIT] Environment tenant could not be determined - signing in to the account's home tenant (the browser opens for the first request of the session)");
+                ? $"[JIT] Environment tenant: {tenant} - signing in to this tenant {how}"
+                : $"[JIT] Environment tenant could not be determined - signing in to the account's home tenant {how}");
 
-            var token = await GetCredential(tenant ?? DefaultTenant).GetTokenAsync(
-                new TokenRequestContext(new[] { JitAccessHelper.BuildTokenScope(normalizedEnvironmentUrl) }),
-                cancellationToken);
+            var credential = GetCredential(tenant ?? DefaultTenant);
+            var context = new TokenRequestContext(new[] { JitAccessHelper.BuildTokenScope(normalizedEnvironmentUrl) });
+            AccessToken token;
+            try
+            {
+                token = await credential.GetTokenAsync(context, cancellationToken);
+            }
+            catch (AuthenticationRequiredException ex)
+            {
+                if (!interactive)
+                    throw new SignInRequiredException(ex);
+                await credential.AuthenticateAsync(context, cancellationToken);
+                token = await credential.GetTokenAsync(context, cancellationToken);
+            }
             var (account, tokenTenant) = JitAccessHelper.DescribeAccessToken(token.Token);
             log($"[JIT] Signed in as {(account.Length > 0 ? account : "(unknown account)")}, tenant {(tokenTenant.Length > 0 ? tokenTenant : "(unknown)")}; " +
                 $"calling {JitAccessHelper.ActionName}");
