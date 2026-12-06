@@ -7,6 +7,12 @@ namespace DBSyncTool.Models
         public string Password { get; set; } = string.Empty;
         public int ConnectionTimeout { get; set; } = 3;
         public int CommandTimeout { get; set; } = 600;
+        // Dataverse URL of the environment (https://xxx.crm4.dynamics.com), used only by the
+        // "Request JIT" button to request just-in-time SQL credentials
+        public string EnvironmentUrl { get; set; } = string.Empty;
+        // Expiry of the JIT credentials stored in Username/Password (null = not JIT / unknown),
+        // shown as a countdown; cleared when the credentials are replaced by hand
+        public DateTimeOffset? JitExpiration { get; set; }
 
         // Helper method to parse ServerDatabase
         public (string Server, string Database) ParseServerDatabase()
