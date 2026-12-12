@@ -26,6 +26,94 @@ namespace DBSyncTool.Services
         public event EventHandler? TimestampsUpdated;
         public event EventHandler? MaxRecIdsUpdated;
 
+        // Tier2 "committed up to" rowversion (Tier2DataService.GetCommittedRowVersionAsync),
+        // shared by the workers and re-read at most every CommitBoundMaxAgeSeconds
+        private const int CommitBoundMaxAgeSeconds = 5;
+        private const long OpenTransactionWarningRowVersions = 1_000_000;
+        private readonly SemaphoreSlim _commitBoundLock = new(1, 1);
+        private byte[]? _commitBound;
+        private long _commitBoundReadAt;        // Stopwatch timestamp of the last read; 0 = not read yet
+        private bool _commitBoundUnavailable;   // Tier2 cannot report it: timestamps are saved as before
+
+        /// <summary>
+        /// The Tier2 committed-rowversion bound for a table that is about to be read. A value
+        /// read a few seconds ago is reused: an older bound is only lower, which is the safe
+        /// direction. Returns null when Tier2 cannot report it (then nothing is capped).
+        /// </summary>
+        private async Task<byte[]?> GetTier2CommitBoundAsync(CancellationToken cancellationToken)
+        {
+            await _commitBoundLock.WaitAsync(cancellationToken);
+            try
+            {
+                if (_commitBoundUnavailable)
+                    return null;
+
+                if (_commitBoundReadAt != 0 &&
+                    Stopwatch.GetElapsedTime(_commitBoundReadAt).TotalSeconds < CommitBoundMaxAgeSeconds)
+                    return _commitBound;
+
+                try
+                {
+                    long readAt = Stopwatch.GetTimestamp();   // before the query: the value is at least this old
+                    var (bound, behind) = await _tier2Service.GetCommittedRowVersionAsync(cancellationToken);
+                    if (_commitBoundReadAt == 0)
+                    {
+                        _logger($"Tier2 committed rowversion: {TimestampHelper.ToHexString(bound)} (saved Tier2 timestamps never exceed the value read before a table is copied)");
+                        if (behind > OpenTransactionWarningRowVersions)
+                        {
+                            _logger($"WARNING: a Tier2 transaction has been open for {behind:N0} rowversions. Until it ends, everything changed in Tier2 since it started " +
+                                    "is copied again by the next run (correct, but more work) - check Tier2 for a long-running or abandoned transaction");
+                        }
+                    }
+                    _commitBound = bound;
+                    _commitBoundReadAt = readAt;
+                    return bound;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    if (_commitBoundReadAt != 0)
+                        return _commitBound;   // keep the last value: it is older, so still safe
+
+                    _commitBoundUnavailable = true;
+                    _logger($"Warning: Tier2 did not return MIN_ACTIVE_ROWVERSION ({ex.Message}) - saved Tier2 timestamps are not capped in this run");
+                    return null;
+                }
+            }
+            finally
+            {
+                _commitBoundLock.Release();
+            }
+        }
+
+        /// <summary>Forget the cached bound: a new operation starts (possibly on a new Tier2 connection).</summary>
+        private void ResetTier2CommitBound()
+        {
+            _commitBound = null;
+            _commitBoundReadAt = 0;
+            _commitBoundUnavailable = false;
+        }
+
+        /// <summary>
+        /// The Tier2 timestamp to save for a table: the highest rowversion that was read, but
+        /// never above the committed bound taken before the table was read
+        /// (<see cref="TableInfo.Tier2CommitBound"/>). Without the cap a later incremental run
+        /// skips, for good, a row that
+        ///  - was changed in Tier2 after it was read while later rows of the same table were
+        ///    still being read (chunked STREAM route, or the second query of the incremental route), or
+        ///  - was written by a Tier2 transaction that was still open when the table was read.
+        /// Such rows have a rowversion above the bound, so the next run sees them as changed.
+        /// </summary>
+        private byte[] CapTier2Timestamp(TableInfo table, byte[] maxRead)
+        {
+            byte[]? bound = table.Tier2CommitBound;
+            if (bound == null || TimestampHelper.CompareTimestamp(maxRead, bound) <= 0)
+                return maxRead;
+
+            _logger($"[{table.TableName}] Tier2 timestamp to save lowered from {TimestampHelper.ToHexString(maxRead)} to {TimestampHelper.ToHexString(bound)}: " +
+                    "rows changed in Tier2 while the table was copied (or a Tier2 transaction was still open) - the next run picks them up");
+            return bound;
+        }
+
         /// <summary>
         /// Optional: true when the connection credentials should be replaced before the next
         /// table starts (JIT credentials about to expire). Must be cheap and thread-safe.
@@ -525,6 +613,7 @@ namespace DBSyncTool.Services
                 // AxDB too: its credentials may have been replaced (e.g. new JIT credentials)
                 _axDbService = new AxDbDataService(_config.AxDbConnection, _logger);
                 _renewalGate = new WorkerPauseGate();
+                ResetTier2CommitBound();
                 await ReapplyFiltersAndStrategiesAsync();
 
                 var pendingTables = _tables.Where(t => t.Status == TableStatus.Pending).ToList();
@@ -657,6 +746,7 @@ namespace DBSyncTool.Services
                 // AxDB too: its credentials may have been replaced (e.g. new JIT credentials)
                 _axDbService = new AxDbDataService(_config.AxDbConnection, _logger);
                 _renewalGate = new WorkerPauseGate();
+                ResetTier2CommitBound();
 
                 var failedTables = _tables
                     .Where(t => t.Status == TableStatus.FetchError ||
@@ -1037,6 +1127,7 @@ namespace DBSyncTool.Services
             {
                 _logger($"─────────────────────────────────────────────");
                 _logger($"Processing single table: {tableName}");
+                ResetTier2CommitBound();
 
                 await ProcessSingleTableAsync(table, cancellationToken);
 
@@ -1129,6 +1220,7 @@ namespace DBSyncTool.Services
                 byte[] tier2MaxTimestamp = controlData.AsEnumerable()
                     .Select(r => r.Field<byte[]>("SysRowVersion"))
                     .Max(new TimestampComparer())!;
+                tier2MaxTimestamp = CapTier2Timestamp(table, tier2MaxTimestamp);
 
                 long tier2ChangedCount = controlData.AsEnumerable()
                     .Count(r => TimestampHelper.CompareTimestamp(r.Field<byte[]>("SysRowVersion"), table.StoredTier2Timestamp) > 0);
@@ -1632,6 +1724,7 @@ namespace DBSyncTool.Services
 
                         if (tier2MaxTs != null && axdbMaxTs != null)
                         {
+                            tier2MaxTs = CapTier2Timestamp(table, tier2MaxTs);
                             _timestampManager.SetTimestamps(table.TableName, tier2MaxTs, axdbMaxTs);
                             _logger($"[{table.TableName}] Timestamps saved: Tier2={TimestampHelper.ToHexString(tier2MaxTs)}, AxDB={TimestampHelper.ToHexString(axdbMaxTs)}");
                             _timestampManager.SaveToConfig(_config);
@@ -1920,6 +2013,7 @@ namespace DBSyncTool.Services
 
                             if (tier2MaxTs != null && axdbMaxTs != null)
                             {
+                                tier2MaxTs = CapTier2Timestamp(table, tier2MaxTs);
                                 _timestampManager.SetTimestamps(table.TableName, tier2MaxTs, axdbMaxTs);
                                 _logger($"[{table.TableName}] Timestamps saved: Tier2={TimestampHelper.ToHexString(tier2MaxTs)}, AxDB={TimestampHelper.ToHexString(axdbMaxTs)}");
                                 _timestampManager.SaveToConfig(_config);
@@ -2030,6 +2124,12 @@ namespace DBSyncTool.Services
         /// </summary>
         private async Task RouteSingleTableAsync(TableInfo table, CancellationToken cancellationToken)
         {
+            // Before anything of this table is read from Tier2 (see CapTier2Timestamp). Only
+            // tables with SysRowVersion save a Tier2 timestamp.
+            table.Tier2CommitBound = table.CopyableFields.Any(f => f.Equals("SYSROWVERSION", StringComparison.OrdinalIgnoreCase))
+                ? await GetTier2CommitBoundAsync(cancellationToken)
+                : null;
+
             // STREAM: large tables whose AxDB content ends up exactly the fetched set anyway
             // (System, TRUNCATE, whole-table RecId copy without saved timestamps) are piped
             // from the Tier2 reader into SqlBulkCopy instead of being loaded into memory.

@@ -437,6 +437,33 @@ namespace DBSyncTool.Services
         }
 
         /// <summary>
+        /// The highest rowversion that is certainly committed in Tier2 right now:
+        /// MIN_ACTIVE_ROWVERSION() - 1. Every change that commits after this call carries a
+        /// higher rowversion - either its transaction is still open (then its rowversions are
+        /// at or above MIN_ACTIVE_ROWVERSION) or it has not started yet (above @@DBTS).
+        /// A saved Tier2 timestamp must never exceed the value read BEFORE the table's data was
+        /// read, otherwise such a change is skipped by every later incremental run
+        /// (see CopyOrchestrator.CapTier2Timestamp). Needs no special permission.
+        /// Also returns how far the bound is behind the last rowversion used (@@DBTS): more than
+        /// zero means a Tier2 transaction that wrote rows is still open.
+        /// </summary>
+        public async Task<(byte[]? Bound, long BehindLastUsed)> GetCommittedRowVersionAsync(CancellationToken cancellationToken)
+        {
+            const string sql = @"SELECT CAST(CAST(MIN_ACTIVE_ROWVERSION() AS BIGINT) - 1 AS BINARY(8)),
+       CAST(@@DBTS AS BIGINT) - (CAST(MIN_ACTIVE_ROWVERSION() AS BIGINT) - 1)";
+
+            using var connection = new SqlConnection(_connectionString);
+            using var command = new SqlCommand(sql, connection);
+            command.CommandTimeout = _connectionSettings.CommandTimeout;
+
+            await connection.OpenAsync(cancellationToken);
+            using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                return (null, 0);
+            return (reader.IsDBNull(0) ? null : (byte[])reader.GetValue(0), reader.IsDBNull(1) ? 0 : Math.Max(0, reader.GetInt64(1)));
+        }
+
+        /// <summary>
         /// Fetches control data (RecId, SysRowVersion) for optimized comparison
         /// </summary>
         public async Task<DataTable> FetchControlDataAsync(

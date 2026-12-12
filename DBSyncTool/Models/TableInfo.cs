@@ -69,6 +69,13 @@ namespace DBSyncTool.Models
         public byte[]? StoredAxDBTimestamp { get; set; }
         public DataTable? ControlData { get; set; }  // RecId, SysRowVersion from Tier2
 
+        /// <summary>
+        /// Tier2's committed rowversion bound, read before this table's data was read in the
+        /// current attempt. The Tier2 timestamp saved for the table never exceeds it
+        /// (CopyOrchestrator.CapTier2Timestamp). Null: not read / not available.
+        /// </summary>
+        public byte[]? Tier2CommitBound { get; set; }
+
         // MaxRecId Optimization for Fallback Mode (tables without SysRowVersion)
         public long? StoredMaxRecId { get; set; }
 
