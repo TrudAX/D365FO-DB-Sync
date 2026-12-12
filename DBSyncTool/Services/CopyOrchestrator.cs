@@ -26,6 +26,14 @@ namespace DBSyncTool.Services
         public event EventHandler? TimestampsUpdated;
         public event EventHandler? MaxRecIdsUpdated;
 
+        /// <summary>
+        /// How many tables may fail before Process Tables / Retry Failed stops itself.
+        /// 1 (default): stop on the first failure, so a general problem (AxDB log full, connection
+        /// lost) does not churn through every remaining table. An unattended run can raise it to
+        /// get past individual bad tables; the failed ones are still reported.
+        /// </summary>
+        public int MaxFailedTables { get; set; } = 1;
+
         // Tier2 "committed up to" rowversion (Tier2DataService.GetCommittedRowVersionAsync),
         // shared by the workers and re-read at most every CommitBoundMaxAgeSeconds
         private const int CommitBoundMaxAgeSeconds = 5;
@@ -665,16 +673,23 @@ namespace DBSyncTool.Services
                         }
                         else
                         {
-                            Interlocked.Increment(ref failed);
+                            int failedNow = Interlocked.Increment(ref failed);
 
-                            // Auto-stop: cancel the entire run on the first table failure so
-                            // workers stop pulling new tables instead of churning through the
-                            // remaining queue (e.g. when the AxDB transaction log is full).
-                            // Remaining queued tables stay Pending; failed ones can be retried.
+                            // Auto-stop: cancel the entire run on the first table failure (or the
+                            // MaxFailedTables-th) so workers stop pulling new tables instead of
+                            // churning through the remaining queue (e.g. when the AxDB transaction
+                            // log is full). Remaining queued tables stay Pending; failed ones can be retried.
                             if (!cancellationToken.IsCancellationRequested)
                             {
-                                _logger($"Auto-stopping run: {table.TableName} failed ({table.Status}: {table.Error}). Cancelling remaining tables.");
-                                cts.Cancel();
+                                if (failedNow >= MaxFailedTables)
+                                {
+                                    _logger($"Auto-stopping run: {table.TableName} failed ({table.Status}: {table.Error}). Cancelling remaining tables.");
+                                    cts.Cancel();
+                                }
+                                else
+                                {
+                                    _logger($"{table.TableName} failed ({table.Status}: {table.Error}) - continuing with the other tables ({failedNow} of {MaxFailedTables} allowed failures)");
+                                }
                             }
                         }
 
@@ -803,13 +818,21 @@ namespace DBSyncTool.Services
                         }
                         else
                         {
-                            Interlocked.Increment(ref failed);
+                            int failedNow = Interlocked.Increment(ref failed);
 
-                            // Auto-stop the retry run on the first failure (e.g. log still full)
+                            // Auto-stop the retry run on the first failure (e.g. log still full),
+                            // or on the MaxFailedTables-th
                             if (!cancellationToken.IsCancellationRequested)
                             {
-                                _logger($"Auto-stopping retry: {table.TableName} failed ({table.Status}: {table.Error}). Cancelling remaining tables.");
-                                cts.Cancel();
+                                if (failedNow >= MaxFailedTables)
+                                {
+                                    _logger($"Auto-stopping retry: {table.TableName} failed ({table.Status}: {table.Error}). Cancelling remaining tables.");
+                                    cts.Cancel();
+                                }
+                                else
+                                {
+                                    _logger($"{table.TableName} failed ({table.Status}: {table.Error}) - continuing with the other tables ({failedNow} of {MaxFailedTables} allowed failures)");
+                                }
                             }
                         }
 

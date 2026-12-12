@@ -52,6 +52,9 @@ namespace DBSyncTool.Cli
         /// <summary>--retry-failed: automatic re-runs of Process Tables while tables are failed.</summary>
         public int RetryFailed { get; private set; }
 
+        /// <summary>--max-failures: tables that may fail before the run stops itself (default 1: the first failure stops it).</summary>
+        public int MaxFailures { get; private set; } = 1;
+
         /// <summary>--post-actions: run the configured post-transfer actions after a fully successful run.</summary>
         public bool PostActions { get; private set; }
 
@@ -113,6 +116,10 @@ namespace DBSyncTool.Cli
 
                     case "--retry-failed":
                         options.RetryFailed = ParseInt(arg, Next(), 0, 20);
+                        break;
+
+                    case "--max-failures":
+                        options.MaxFailures = ParseInt(arg, Next(), 1, 100000);
                         break;
 
                     case "--workers":
@@ -214,6 +221,7 @@ namespace DBSyncTool.Cli
                 if (PostActions) throw new CliUsageException("--post-actions is only valid with run.");
                 if (RetryFailed > 0) throw new CliUsageException("--retry-failed is only valid with run.");
                 if (FailedFrom != null) throw new CliUsageException("--failed-from is only valid with run.");
+                if (MaxFailures != 1) throw new CliUsageException("--max-failures is only valid with run.");
             }
         }
 

@@ -32,6 +32,8 @@ OPTIONS
                           (its result.json)
   --retry-failed <n>      run: when tables fail, run Process Tables again up to n times.
                           Finished tables are not copied again. Stops early without progress.
+  --max-failures <n>      run: keep going past failed tables and stop only when n tables have
+                          failed (default 1: the first failure stops the run, as in the window)
   --post-actions          run: after a run with no failed table, execute the post-transfer
                           actions enabled in the configuration (SQL scripts, backup,
                           PowerShell). Without this option they are never executed.

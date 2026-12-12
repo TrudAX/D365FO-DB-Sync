@@ -434,6 +434,9 @@ namespace DBSyncTool.Cli
             {
                 throw new CliUsageException($"Connection settings are incomplete: {ex.Message}");
             }
+            _orchestrator.MaxFailedTables = _options.MaxFailures;
+            if (_options.MaxFailures > 1)
+                _log.Write($"The run continues past failed tables and stops itself at {_options.MaxFailures} failures");
             _orchestrator.StatusUpdated += (_, status) => _lastStatus = status;
             _orchestrator.TimestampsUpdated += (_, _) => PersistSavedValues();
             _orchestrator.MaxRecIdsUpdated += (_, _) => PersistSavedValues();
@@ -893,6 +896,7 @@ namespace DBSyncTool.Cli
                         ["tables"] = _options.Tables,
                         ["failedFrom"] = _options.FailedFrom,
                         ["retryFailed"] = _options.RetryFailed,
+                        ["maxFailures"] = _options.MaxFailures,
                         ["postActions"] = _options.PostActions,
                         ["noSave"] = _options.NoSave,
                         ["workers"] = _runConfig?.ParallelWorkers
