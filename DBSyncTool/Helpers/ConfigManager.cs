@@ -40,10 +40,16 @@ namespace DBSyncTool.Helpers
             }
         }
 
+        /// <summary>The folder the configuration files are stored in.</summary>
+        public string ConfigFolder => _configPath;
+
         /// <summary>
-        /// Saves a configuration to a JSON file
+        /// Saves a configuration to a JSON file.
+        /// <paramref name="updateLastUsed"/>: also remember it as the configuration the window
+        /// opens next time. The command-line mode passes false - a background run must not
+        /// change which configuration the user sees.
         /// </summary>
-        public void SaveConfiguration(AppConfiguration config)
+        public void SaveConfiguration(AppConfiguration config, bool updateLastUsed = true)
         {
             if (string.IsNullOrWhiteSpace(config.ConfigName))
                 throw new ArgumentException("Configuration name cannot be empty");
@@ -73,7 +79,8 @@ namespace DBSyncTool.Helpers
                 File.WriteAllText(filePath, json);
 
                 // Update last used config
-                File.WriteAllText(_lastConfigPath, config.ConfigName);
+                if (updateLastUsed)
+                    File.WriteAllText(_lastConfigPath, config.ConfigName);
             }
         }
 
