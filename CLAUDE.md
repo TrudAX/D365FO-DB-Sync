@@ -191,6 +191,7 @@ By default, the system matches the last X records between AxDB and Tier2. For so
 - Subsequent runs use INCREMENTAL mode optimization (much faster)
 - Use **Get SQL** (right-click menu) to preview operations before execution
 - Tables are processed in parallel (default: 10 workers, configurable)
+- **Auto retry failed** (Other Settings) re-runs **Process Tables** automatically after a failure (failed + not-yet-started tables) — see [Auto Retry Failed](#auto-retry-failed)
 
 ## Architecture
 
@@ -206,12 +207,14 @@ By default, the system matches the last X records between AxDB and Tier2. For so
 - Handles all interactions with D365FO Azure SQL Database
 - Discovers tables, fetches data, queries SQLDICTIONARY
 - Implements SQLDICTIONARY caching for 10-20x speedup
+- `OpenStreamReaderAsync`: open reader for the [STREAM route](#stream-mode-large-tables) instead of a filled DataTable
 
 **AxDbDataService** (`Services/AxDbDataService.cs`)
 - Handles all interactions with local SQL Server (AxDB)
 - Implements context-aware cleanup strategies
 - Manages triggers, sequences, and bulk inserts via SqlBulkCopy
 - Uses transactions with rollback on errors
+- `StreamInsertAsync`: TRUNCATE + SqlBulkCopy straight from a reader for the [STREAM route](#stream-mode-large-tables)
 
 **PowerShellService** (`Services/PowerShellService.cs`)
 - Runs user-specified .ps1 scripts in-process via `Microsoft.PowerShell.SDK`
@@ -227,7 +230,7 @@ By default, the system matches the last X records between AxDB and Tier2. For so
 ### Data Flow (Two Stages)
 
 1. **Discover Tables**: Discovers tables from Tier2, applies inclusion/exclusion patterns, validates schemas against AxDB, generates fetch SQL for each table
-2. **Process Tables**: Re-applies the current settings to the discovered list (see [Re-applying Settings on Process Tables](#re-applying-settings-on-process-tables)), then parallel workers process tables atomically (each worker: fetch → insert → clear memory → next table). Default: 10 parallel workers, configurable 1-50. Memory cleared immediately after successful insert, retained only for failed tables to enable retry.
+2. **Process Tables**: Re-applies the current settings to the discovered list (see [Re-applying Settings on Process Tables](#re-applying-settings-on-process-tables)), then parallel workers process tables atomically (each worker: fetch → insert → clear memory → next table). Default: 10 parallel workers, configurable 1-50. Memory cleared immediately after successful insert, retained only for failed tables to enable retry. Large tables whose AxDB content ends up exactly the fetched set are not loaded at all — see [STREAM Mode](#stream-mode-large-tables).
 
 ### Copy Strategy System
 
@@ -264,8 +267,52 @@ TableName|RecordCount|sql:CustomQuery -truncate|-notruncate
 - `-truncate` — force TRUNCATE mode before insert for this table.
 - `-notruncate` — the global **Force truncate mode** checkbox does not apply to this table: it is processed exactly as if the checkbox were off. Used to truncate-copy everything *except* a few tables. It does **not** disable the automatic TRUNCATE that normal mode picks when the change percentage or the AxDB excess exceeds `TruncateThresholdPercent` — that decision is made per run from live data.
 - Combining `-truncate` and `-notruncate` on one line is a parse error.
-- Parsed in `CopyOrchestrator.ParseStrategyLine` into `StrategyOverride.UseTruncate` / `NoTruncate`; the effective value is `TableInfo.UseTruncate = strategy.UseTruncate || (TruncateAllTables && !strategy.NoTruncate)`, computed in Discover Tables and in `ApplyStrategyToTable`. Shown in the grid's **Strategy** column as `TRUNC` / `NO-TRUNC`.
+- Parsed in `CopyOrchestrator.ParseStrategyLine` into `StrategyOverride.UseTruncate` / `NoTruncate`; the effective value is `TableInfo.UseTruncate = strategy.UseTruncate || (TruncateAllTables && !strategy.NoTruncate)`, computed in Discover Tables and in `ApplyStrategyToTable`. Shown in the grid's **Strategy** column as `TRUNC` / `NO-TRUNC`, plus `STREAM` when the table will take the [STREAM route](#stream-mode-large-tables).
 - With **Force truncate mode** on, discovery also picks up tables that are empty in Tier2 but non-empty in AxDB (so they get truncated); a `-notruncate` table is skipped there instead, since it would have nothing to copy and must not be truncated.
+
+### STREAM Mode (large tables)
+
+The in-memory routes load the whole fetch into a DataTable (`TableInfo.CachedData`, roughly 2.4x the Tier2 size) before inserting it, which ran a 32 GB VM out of memory with 3 workers on 3–5 GB tables. The STREAM route copies such tables **without materializing them**: TRUNCATE the AxDB table, then pipe the rows from a Tier2 `SqlDataReader` directly into `SqlBulkCopy.WriteToServerAsync(IDataReader)`. Memory stays flat (measured: 2M rows / 1.5 GB table, peak working set 3,461 MB in-memory vs 67 MB streamed, and faster: 66 s vs 113 s).
+
+**Eligibility** — `Helpers/StreamModeRules.ShouldStream(TableInfo)` (pure; the runtime, Get SQL and the grid's Strategy column all call it), only where the final AxDB content is exactly the fetched set anyway, so the result is identical to the in-memory route:
+- **System** table → yes (TRUNCATE + whole table)
+- `UseTruncate` (`-truncate` or **Force truncate mode**) → yes, any strategy (TRUNCATE + full fetch); also when saved timestamps exist, since UseTruncate skips the optimized mode
+- optimized mode (both saved timestamps present) → never (INCREMENTAL only loads RecId + SysRowVersion control data)
+- **RecId strategy copying the whole table** (`RecordsToCopy >= Tier2RowCount`) without saved timestamps → yes: the standard route ends with AxDB = fetched set (TRUNCATE, or delta incl. `DELETE … RecId < MinRecId`). A saved MaxRecId does not matter (it only marks rows unchanged in the delta comparison)
+- everything else (newest-N RecId copies of a larger table, SQL strategies without `-truncate`) → never
+- and in every "yes" case only when the expected data is large: **`MinRowsToStream` = 50,000 rows or `MinSizeMBToStream` = 100 MB** (originally 1,000,000 / 500 MB for memory; lowered because the in-memory route then bulk-inserted with all nonclustered indexes enabled: on a saturated Standard SSD a 500,000-row Force-truncate table took 15–60 min in memory vs 3–8 min streamed incl. index rebuild. The in-memory route now disables them too for emptied tables of at least `DisableIndexesThreshold` rows — see [Index Handling on TRUNCATE-Mode Loads](#index-handling-on-truncate-mode-loads) — so for such loads the difference between the routes is now mainly memory, not index maintenance). Expected rows = `MIN(RecordsToCopy, Tier2RowCount)` for RecId, `Tier2RowCount` for SQL/System (a custom query can return the whole table); expected MB = `BytesPerRow` × expected rows / 1e6 (same measure as **Est Size(MB)**: reserved pages incl. indexes). Smaller tables keep the in-memory route.
+
+**Routing** (`CopyOrchestrator.ProcessSingleTableAsync`): System (large → STREAM, else System mode) → **STREAM** → UseTruncate → optimized → standard.
+
+**Flow** (`ProcessTableStreamModeAsync` → `Tier2DataService.OpenChunkedStreamReaderAsync` (`Tier2ChunkedReader`) or, when not chunkable, `OpenStreamReaderAsync` + `AxDbDataService.StreamInsertAsync`):
+1. Open the Tier2 source — normally **chunked** (see below), otherwise one long reader with the normal `FetchSql`. `CommandBehavior.SequentialAccess`, Tier2 `CommandTimeout` per query (per network read, like `DataAdapter.Fill`), cancellation token → `SqlCommand.Cancel`. The first query runs **before** AxDB is touched, so a broken query never leaves a truncated table.
+2. `Helpers/StreamingDataReader` wraps the source: each row is read once with `GetValues` into a reused buffer (so SequentialAccess works although SqlBulkCopy reads in destination column order) and tracks row count, MIN/MAX(RecId), MAX(SysRowVersion) (`TimestampHelper.CompareTimestamp`), approximate bytes and the time spent in Tier2 reads; a Tier2 read error is remembered so the status becomes `FetchError` instead of `InsertError`.
+3. AxDB: disable triggers → `TruncateWithFallbackAsync` (DELETE if FK/view-referenced) → **disable the nonclustered indexes** (see below) → `SqlBulkCopy` (TableLock, BatchSize 10,000, column mappings by name, BulkCopyTimeout 0, EnableStreaming, NotifyAfter 1,000,000 → progress log line) → **rebuild them** → enable triggers → `UpdateSequenceAsync` (not for System tables). Index rebuild and trigger re-enable run in every outcome (see below). **No transaction**, like the in-memory bulk insert: every 10,000-row batch commits, so a failure/cancel leaves a partially filled table; the table is `FetchError`/`InsertError`/"Cancelled" and the retry (Process Tables re-queue, Auto retry, Retry Failed, Process Selected) simply runs STREAM again, starting with the TRUNCATE.
+4. Saved values exactly like the standard route: SysRowVersion column → Tier2 timestamp = MAX streamed SysRowVersion, AxDB timestamp = AxDB `MAX(SysRowVersion)` (`TimestampsUpdated` → auto-save); no SysRowVersion → MaxRecId = MAX streamed RecId (`MaxRecIdsUpdated`). System tables save nothing. With timestamps saved, the next run is optimized (INCREMENTAL) and no longer streams unless `-truncate` / Force truncate mode is set.
+5. `RecordsFetched` / `RecordsToCopy` = streamed rows, `MinRecId`, `EstimatedSizeMB` recomputed (as standard); timing: Fetch = reader open + time inside Tier2 reads, Delete = TRUNCATE, Insert = bulk copy minus Tier2 read time + sequence. `CachedData` stays null.
+- Log: `Route STREAM: <reason>`, reader open time, a progress line every 1,000,000 rows (rows, ~MB, MB/s) and a final line (rows, MB, MB/s, rows/s).
+- A Tier2 reader that is abandoned mid-stream (AxDB error, cancel) is cancelled before it is closed, so closing does not drain the remaining rows.
+- Not streamed (still in memory): the optimized route's TRUNCATE branch (change/excess ≥ threshold) and its control data, SQL strategies without `-truncate`, newest-N RecId copies without `-truncate`.
+
+**Nonclustered indexes disabled during the load** (`AxDbDataService.StreamInsertAsync` / `DisableNonclusteredIndexesAsync` / `RebuildIndexesAsync`, SQL text in `Helpers/StreamIndexSql.cs`, shared with Get SQL). Large D365 loads are disk-bound by index maintenance (DIMENSIONATTRIBUTEVALUECOMBINATION has 49 NC indexes; 1.99M rows took 48 min). Only in the STREAM route and only after the route emptied the table, so a rebuild is cheap and equivalent. Same setting as the in-memory TRUNCATE-mode load: only when **`DisableIndexesThreshold`** > 0 and the expected rows (`StreamModeRules.ExpectedRows`, the row count is not known before the stream ends) reach it; otherwise the indexes stay enabled for the load (logged), but marked leftovers are still rebuilt and stale markers dropped.
+- **Which**: `sys.indexes` type 2 (nonclustered rowstore), not hypothetical, of `[dbo].[T]` (`StreamIndexSql.ListIndexesSql`). Enabled ones are disabled with `ALTER INDEX [x] ON [dbo].[T] DISABLE` (schema-lock timeout as for triggers), **except** those referenced by a foreign key (`sys.foreign_keys.key_index_id`) — disabling them would disable the FK; they stay enabled and are logged — and **except the primary key index of a change-tracked table** (`is_primary_key` + `sys.change_tracking_tables`, column `change_tracking_pk`): SQL Server refuses that DISABLE ("cannot be disabled because the table has change tracking enabled", e.g. `LEDGERCOV.I_14674REFIDX`; a UDE AxDB had 51 change-tracked tables), so it stays enabled and is logged `kept enabled (primary key of a change-tracked table)`. Unique indexes are disabled too (uniqueness is checked again by the rebuild). The clustered index / heap is never touched.
+- **Marker — D365's own disabled indexes are never touched**: D365 itself keeps some nonclustered indexes DISABLED on purpose (indexes of switched-off configuration keys, e.g. `INVENTTABLEMODULE.I_15049TAXWITHHOLDITEMGROUPHEADING_THIDX`, `_RU` indexes, index-tuning indexes like `CreatedTrxId_*_IDX`). So every index the route disables first gets the extended property **`DBSyncTool_DisabledForLoad`** (`sys.sp_addextendedproperty … @level2type = N'INDEX'`, value = UTC time), then `ALTER INDEX … DISABLE`. Stored in the database, the marker survives a killed process; it survives DISABLE and a failed REBUILD (verified). At the start of a STREAM table (`ListIndexesSql` returns `dbsynctool_marked` from `sys.extended_properties` class 7):
+  - disabled **with** the marker → leftover of an interrupted run → rebuilt in this run (logged `still disabled by an interrupted DBSyncTool run`)
+  - disabled **without** the marker → D365's own → never disabled, rebuilt or otherwise touched (logged once: `left disabled (not disabled by DBSyncTool): …`; summary `N left disabled (D365)`)
+  - enabled **with** a stale marker (process died between marker and DISABLE, or between REBUILD and marker drop) → the marker is dropped, then the index is handled like any enabled one
+  - The marker is dropped (`sp_dropextendedproperty`) right after a successful REBUILD and **kept when the rebuild fails**, so the next STREAM run of the table rebuilds it. Extended properties were chosen over a tool-side list because they live with the index in AxDB (no config file to lose, visible to anyone inspecting the index) and need only db_owner. Marked leftovers also count as the tool's own for the pre-run check and the **Rebuild Indexes** button — see [Index Handling on TRUNCATE-Mode Loads](#index-handling-on-truncate-mode-loads).
+- **Rebuild**: `ALTER INDEX [x] ON [dbo].[T] REBUILD` for exactly the listed indexes, one after the other (not `ALTER INDEX ALL`, which would rebuild the clustered index too), MAXDOP default, no SORT_IN_TEMPDB — measured on 400k rows × 19 indexes: sequential 40.1 s, SORT_IN_TEMPDB 41.6 s, 4 parallel connections 40.9 s, so the simplest variant stays. Per index: `CancellationToken.None`, timeout `StreamIndexSql.RebuildCommandTimeoutSeconds` (4 h), each logged with its time; summary `rebuilt N of M … in Xs`. Disable + load + rebuild + sequence count as **Insert** time; the STREAM summary line shows the load MB/s without them plus `indexes: N disabled during the load, rebuilt in Xs`.
+- **Every outcome**: success, AxDB error, Tier2 error / resumes exhausted, Stop and the auto-stop all rebuild the listed indexes (log `rebuilding N disabled indexes after cancel/failure`) and re-enable the triggers. After a failure the original connection is discarded (`ClearPool`) and a fresh one is used; a connection lost during a rebuild is replaced and that index retried once. The original error (or the cancellation) is still what the table reports.
+- **Rebuild failure** (e.g. duplicates in Tier2 for a unique index, which the disabled index did not reject during the load): the remaining indexes are still rebuilt, triggers re-enabled, then `IndexRebuildException` → `InsertError`, message e.g. `Index [X] on T could not be rebuilt after the load and stays DISABLED (SqlException 1505: …) - find the duplicates with: SELECT <keys>, COUNT(*) … HAVING COUNT(*) > 1 ; remove them, then run: ALTER INDEX [X] ON [dbo].[T] REBUILD`. No saved values. The index keeps its marker, so the next STREAM run of the table rebuilds it automatically. Before this change the bulk insert itself failed on the duplicate (partial table).
+
+**Chunked, resumable Tier2 reads** (`Helpers/StreamChunkSql.cs` builds the SQL — pure, shared with Get SQL; `Services/Tier2ChunkedReader.cs` runs it). One long reader lives as long as the AxDB insert takes, and on Azure SQL (ApplicationIntent=ReadOnly) such reads get dropped ("transport-level error … forcibly closed", "session has been disconnected because of a high priority DDL operation" from index maintenance) — which restarted the whole table. So Tier2 is read in RecId keyset chunks of **`StreamChunkSql.ChunkSize` = 200,000 rows** (~200 MB of a wide table, a few seconds per query), ascending RecId, each a short query on the same connection; to SqlBulkCopy the chunks look like one `IDataReader`. A chunk shorter than 200,000 rows ends the stream.
+- **Whole-table RecId copy / System table with RECID**: `SELECT TOP (200000) <cols> FROM [T] WHERE [RECID] > @LastRecId ORDER BY [RECID]` (no TOP N / DESC).
+- **Newest-N RecId copy** (`-truncate` / Force truncate, RecordsToCopy < Tier2 rows): `@MinRecId = SELECT MIN([RECID]) FROM (SELECT TOP (N) [RECID] FROM [T] ORDER BY [RECID] DESC)` once, then chunks with `[RECID] >= @MinRecId AND [RECID] > @LastRecId`. Rows inserted in Tier2 during the copy (higher RecIds) are included.
+- **SQL strategy**: the `FetchSql` (placeholders replaced exactly as for the in-memory fetch: `*` → column list, `@recordCount`, `@sysRowVersionFilter` → `(1 = 1)`) becomes a derived table: `SELECT TOP (200000) <cols> FROM (<FetchSql on its own lines>) AS [stream_src] WHERE [stream_src].[RECID] > @LastRecId ORDER BY [stream_src].[RECID]`. `StreamChunkSql.TryMakeDerivedTable` tokenizes the SQL (skips strings, `[..]` / `".."` identifiers, comments, parentheses) and removes a trailing **top-level** `ORDER BY` (meaningless for the set). It refuses — the table then falls back to the single long reader, reason logged and shown in Get SQL — when the SQL does not start with `SELECT` (CTE), has several statements, a top-level `TOP` / `OFFSET` / `FETCH` (the set would be re-evaluated per chunk) / `INTO` / `OPTION` / `FOR` / `COMPUTE`, or cannot be parsed. Also not chunked: tables without a RECID column (typical System tables).
+- **Resume**: a Tier2 read (or chunk open) that fails with a transient error (`Helpers/TransientSqlErrors.cs`) is retried **inside the reader**, up to **`MaxResumeRetries` = 5** times per table, after **5, 15, 30, 60, 60 s** (`RetryDelaysSeconds`; Stop interrupts the wait): the broken connection is disposed and its pool cleared, and a new connection runs the next chunk with `@LastRecId` = RecId of the last row handed to SqlBulkCopy. That row was read completely (`GetValues`), and SqlBulkCopy never sees the error — its AxDB bulk insert and open batch just wait — so nothing is lost or copied twice and no AxDB resume query (`MAX(RECID)`) is needed. Each resume is logged (`Tier2 read failed after N rows (SqlException n: …) - resume k/5 in Xs on a new connection, continuing after RecId R`); the final line shows the number of chunk queries and resumes. After 5 resumes, or on a non-transient error, the error reaches SqlBulkCopy and the table fails (`FetchError`) as before.
+- **Transient** (`TransientSqlErrors.IsTransient`, whole exception chain incl. `SqlException.Errors`): numbers 64, 121, 233, 10053, 10054, 10060, 10061 (transport), 596, 1205, 1219, 3980, 6005 (session killed / batch aborted), 4060, 4221, 40143, 40197, 40501, 40540, 40613, 49918–49920, 10928, 10929 (Azure); any `SocketException` / `IOException`; messages containing "transport-level error", "forcibly closed", "severe error occurred on the current command", "connection was closed", "connection is broken", "physical connection is not usable", "session has been disconnected", "semaphore timeout". Not transient: command timeout (-2) and deterministic errors (syntax, missing object/column, permissions, conversion, divide by zero).
+- **Batch behavior** (verified, no transaction): when the source fails mid-batch, SqlBulkCopy aborts the in-flight batch (rolled back as one statement) and the earlier 10,000-row batches stay committed — a divide-by-zero at row 700,000 left exactly 690,000 rows, MAX(RECID) = row 690,000. The in-reader resume never interrupts a batch, so this only matters for a table that finally fails.
+- The single-reader fallback has no resume: a dropped connection fails the table (retry = TRUNCATE + full stream).
 
 ### Re-applying Settings on Process Tables
 
@@ -304,6 +351,8 @@ Connection tab under **Execution Settings** as *Disable indexes over N records*.
   DISABLE there (it only warns) but silently disables the foreign key with it, and a later REBUILD
   does **not** restore the constraint - it stays `is_disabled = 1, is_not_trusted = 1`. AxDB has a
   handful of real foreign keys, so this exclusion matters.
+- The **primary key index of a change-tracked table is excluded** too (`GetDisableableIndexesAsync`):
+  SQL Server refuses to disable it, because change tracking needs the PK constraint.
 - Only plain `NONCLUSTERED` indexes are considered, so columnstore/XML/spatial are left alone.
 - The rebuild runs **before** `UpdateSequenceAsync`, which reads `MAX(RecId)` and wants its index back.
 - Every exit path rebuilds, including errors and cancellation (`TryRebuildAfterFailureAsync`, which
@@ -351,6 +400,37 @@ Each of the three has an overload taking a `SqlConnection` so the logic can be e
 the SQL-authentication connection string. If AxDB cannot be reached the check logs a warning and
 lets the operation proceed, so the real connection error is what the user sees.
 
+**Two ownership records, one check.** The in-memory route above records its indexes in breadcrumb
+files; the [STREAM route](#stream-mode-large-tables) and the [columnstore guard](#columnstore-guard-sql-server-bug-3624)
+record theirs in AxDB as the `DBSyncTool_DisabledForLoad` extended property on the index.
+`GetOwnDisabledIndexesAsync` returns both (marker-owned ones via `GetMarkedDisabledIndexesAsync` /
+`StreamIndexSql.ListMarkedDisabledSql`: disabled + marker, `dbo` tables), so the pre-run check blocks
+on a STREAM leftover too and **Rebuild Indexes** rebuilds it and drops its marker. It therefore
+always connects to AxDB (one catalog query), not only when breadcrumb files exist. A STREAM run of
+the table would also rebuild its own leftovers by itself, but any other route would load into the
+table with them disabled — hence the block.
+
+### Auto Retry Failed
+
+The **Auto retry failed** checkbox (Tables tab → **Other Settings**, `AppConfiguration.AutoRetryFailed`, default off) re-runs **Process Tables** automatically when an operation ends with failed tables: failed tables and the tables the auto-stop on first failure never started are processed with the current settings (see [Re-applying Settings on Process Tables](#re-applying-settings-on-process-tables)); already inserted tables are not copied again.
+
+- Only after **Process Tables**, **Run All** and **Retry Failed** (they call `ExecuteOperationAsync(..., autoRetryFailed: true)`); never after Discover Tables or Process Selected.
+- `MainForm.AutoRetryFailedTablesAsync` runs inside `ExecuteOperationAsync`'s `try`, right after the operation, so the run stays "executing" (Stop enabled, other buttons disabled). Each attempt does what the Process Tables button does: the duplicate strategy line check (`GetStrategyDuplicates`; on duplicates the auto retry is logged and stopped, no dialog), `SaveConfigurationFromUI()` (after `RefreshTimestampUI()`, so saved values written by the run are not overwritten by stale textboxes), `CopyOrchestrator.ProcessTablesAsync()`, then drops `Inserted` tables from `_pendingStrategyClears`.
+- **Bounded**: at most `MaxAutoRetries` (3) attempts per user-started operation; stops early when an attempt makes no progress (same set of failed tables **and** no new `Inserted` table). Each attempt and the stop reason are logged (`Auto retry 1/3: N failed table(s) - ...`); if failed or `Pending` tables remain afterwards, a final line lists them.
+- **User Stop is never auto-retried**: the auto-stop on first failure and the Stop button both cancel the orchestrator's token and leave `FetchError` / "Cancelled" rows, so `BtnStop_Click` sets `_userStopRequested` (reset at the start of every operation); the loop checks it before the first and after every attempt.
+- **Post-transfer actions** run in `ExecuteOperationAsync`'s `finally`, i.e. once, after the last automatic retry, with unchanged conditions (all tables `Inserted`/`Excluded`).
+
+### Per-Table Retry on Bulk Insert Schema Changes
+
+On D365 unified developer environments (UDE) large bulk inserts into AxDB fail now and then with *"Insert bulk failed due to a schema change of the target table."* (4891) or *"INSERT BULK statement does not support recompile."* - something changes the target table's metadata while the INSERT BULK runs (most likely the platform's automatic maintenance, DAMS, which owns the `_dta_dams_index_*` indexes; switching `AUTO_UPDATE_STATISTICS_ASYNC` off did not help). The data is not the cause, so the same table succeeds when run again. Before this, such a failure triggered the auto-stop on first failure, which cancelled every other running table (each then rebuilt its disabled indexes - 10-15 minutes lost per hit).
+
+- `CopyOrchestrator.ProcessSingleTableAsync` runs the route (`RouteSingleTableAsync`: System → STREAM → UseTruncate → optimized → standard) in a loop: when the table ends `InsertError`/`FetchError` with one of these two messages and the run is not cancelled, it is reset to `Pending` (memory released) and the same route runs again - re-fetch, and for TRUNCATE/STREAM the TRUNCATE first - after 15, 30, 60 s, at most `BulkInsertSchemaChangeRetry.MaxRetries` (3) retries. Other workers keep running; only when the retries are used up does the table fail and the auto-stop apply.
+- Decision logic in `Helpers/BulkInsertSchemaChangeRetry.cs` (pure: `IsSchemaChangeError` matches the messages case-insensitively, `ShouldRetry`, `DelayFor`). Every other error (duplicate key, log full, timeouts, Cancelled) fails the table as before.
+- Logged per retry: `[T] Bulk insert broken by a concurrent change of the AxDB table (<error>) - retrying this table k/3 in Xs; other tables keep running`. The table's total time covers all attempts.
+- Independent of **Auto retry failed** (which re-runs Process Tables after the operation): this retry happens inside the run, for that one table.
+- **STREAM resume first** (chunked Tier2 reader only): before the table fails, `AxDbDataService.StreamInsertAsync` continues the load after the last committed row - the 10,000-row batches before the aborted one are committed, in ascending RecId order. On a fresh connection it reads `SELECT MAX([RECID]), COUNT_BIG(*) FROM [T]` (a scan - the RECID index is disabled), waits 15/30/60/60… s, rewinds the source (`StreamingDataReader.RewindAfter` → `Tier2ChunkedReader.RewindAfter`, `IRewindableDataReader`: next chunk `RECID > @LastRecId`, newest-N boundary kept; row count reset to the committed rows, ApproxBytes scaled) and starts a new SqlBulkCopy - **no TRUNCATE, indexes stay disabled, no rebuild in between**. At most `BulkInsertSchemaChangeRetry.MaxResumes` (10) per attempt; logged `[AxDB] T: bulk insert broken by a concurrent change of the table (...) with N rows committed - resume k/10 in Xs, continuing after RecId R`, counted in the STREAM summary line (`n AxDB resume(s)`). Not for the single-reader fallback (no RecId order) or when the Tier2 read itself failed; those go straight to the whole-table retry.
+- **Likely trigger** (seen in `sys.dm_db_stats_properties`): statistics of the table being loaded were auto-updated a few seconds after the first 10,000-row batch, recorded with 10,000 rows - by another session's query compile (the UDE's running AOS reads hot tables like INVENTSUM/INVENTDIM under read committed snapshot, which the bulk-update lock does not block). The next INSERT BULK batch then needs a recompile and fails.
+
 ### Strategy Changes vs Saved Values
 
 Saved values (SysRowVersion timestamps + MaxRecId, **Saved Values** tab) put a table into INCREMENTAL mode, which fetches only rows newer than the stored timestamp. A strategy edit that *widens* the fetch (for example raising the record count) would therefore not be applied on the next run — but an edit that narrows it works fine with the saved values, so they are never cleared without asking. `Helpers/SavedValuesHelper.cs` implements the detection:
@@ -386,6 +466,17 @@ D365FO has metadata/security tables that are NOT registered in SQLDICTIONARY and
 - **Est Size(MB)** = full table size (`SizeGB × 1024`), since the entire table is copied.
 - **Processing** (`CopyOrchestrator.ProcessTableSystemModeAsync` → `AxDbDataService.InsertSystemTableDataAsync`): fetch full table → disable triggers → `TRUNCATE` (falls back to `DELETE` if FK/view-referenced) → `SqlBulkCopy` all columns → re-enable triggers. **No** delta comparison, RecId/sequence update, or timestamp persistence. Existing copy strategies are ignored for these tables.
 
+### Columnstore Guard (SQL Server bug 3624)
+
+On SQL Server 2019 (seen on 15.0.4500.2, RTM-CU32-GDR) **any SqlBulkCopy** (with or without TableLock, even 100 rows) into a table that has an enabled **nonclustered columnstore index** (type 6) **and** an enabled nonclustered rowstore index containing a **rowversion** column (`SYSROWVERSION`, `system_type_id` 189 — D365 creates these itself, named `dbo<TABLE><GUID>`) fails with assertion 3624 / error 17066 (`xmerror.cpp`, stack dump) and the session is killed. `INSERT … SELECT` is not affected. Affected D365 tables include GENERALJOURNALACCOUNTENTRY, GENERALJOURNALENTRY, CUSTINVOICEJOUR/TRANS, BUDGETTRANSACTIONHEADER/LINE, RETAILCUSTINVOICEJOURTABLE and the RETAILTRANSACTION* tables.
+
+- `StreamIndexSql.ListColumnstoreSql` lists the type-6 indexes with disabled flag, marker and `rowversion_index_enabled`. `AxDbDataService.DisableColumnstoreForBulkLoadAsync` runs right before **every** SqlBulkCopy into an AxDB table: enabled + `rowversion_index_enabled` → marker (`DBSyncTool_DisabledForLoad`, the same extended property as the STREAM indexes) + `ALTER INDEX … DISABLE`; disabled with marker → leftover, rebuilt too; disabled without marker → D365's own, untouched; stale marker on an enabled index → dropped. Rebuilding a columnstore index of 500,000 rows takes 2–10 s.
+- **In-memory route** (`InsertDataAsync`, standard / delta / optimized TRUNCATE branch) and **System route** (`InsertSystemTableDataAsync`): rebuilt with `RebuildIndexesAsync` after the bulk copy; after a failure/cancel `RebuildColumnstoreAfterFailureAsync` rebuilds on a fresh connection (the bug kills the session) and the triggers are re-enabled on a fresh connection when the old one is closed (`EnableTriggersAfterFailureAsync`). A failed rebuild after a successful load → `IndexRebuildException`.
+- **STREAM route**: called after `DisableNonclusteredIndexesAsync`, so normally a no-op (the SYSROWVERSION indexes are already disabled); it picks up columnstore leftovers of an interrupted in-memory load, rebuilt with the other indexes.
+- **INCREMENTAL route** (`CopyOrchestrator.ProcessTableOptimizedAsync`, its own SqlBulkCopy inside the table's transaction): `DisableColumnstoreInTransactionAsync` / `RebuildColumnstoreInTransactionAsync` run inside that transaction, so a rollback (including the one SQL Server does when the session dies) re-enables the index and drops the marker by itself.
+- **Get SQL** appends a `COLUMNSTORE GUARD` section for every route (`SqlPreviewBuilder.ColumnstoreGuardNote`).
+- Verified on a real AxDB: Force truncate copy of the affected tables (previously error 3624) and an INCREMENTAL run inserting missing rows (previously error 3624) both succeed; no disabled columnstore index, marker or disabled trigger left.
+
 ### SQLDICTIONARY Caching
 
 Critical optimization in `Models/SqlDictionaryCache.cs`:
@@ -410,6 +501,7 @@ Critical optimization in `Models/SqlDictionaryCache.cs`:
 - `DisableIndexesThreshold`: rows needed before nonclustered indexes are disabled for a TRUNCATE-mode load (default: 50000, 0 = off) — see [Index Handling on TRUNCATE-Mode Loads](#index-handling-on-truncate-mode-loads)
 - Saved values storage — newline-separated `TABLENAME,value` entries, **comma**-separated (not pipe), table name uppercased: `Tier2Timestamps` and `AxDBTimestamps` hold `TABLENAME,0xHEXVALUE`, `MaxTransferredRecIds` holds `TABLENAME,12345`. Written by `TimestampManager.FormatTimestampText` / `MaxRecIdManager.FormatMaxRecIdText` and parsed back by their `Parse*` counterparts; `SavedValuesHelper` splits on the same comma when clearing a table's values
 - `TruncateThresholdPercent` controls INCREMENTAL vs TRUNCATE mode decision (default: 40)
+- `AutoRetryFailed`: automatic bounded re-run of Process Tables after Process Tables / Run All / Retry Failed ends with failed tables (default: false)
 - `PowerShellScriptPath`: Path to .ps1 script executed after backup
 - `PowerShellAutoExecute`: Whether to auto-run PowerShell script after successful backup
 - `LastBackupPath`: Resolved path from last successful backup (persisted for manual PowerShell execution)
@@ -531,6 +623,8 @@ Used when changes ≥ threshold OR `-truncate` flag OR first run with excess rec
 6. Update sequence to max(RecId)+1
 7. Save new timestamps (Tier2 and AxDB max values)
 
+A large `-truncate` / Force-truncate table runs these steps as the [STREAM route](#stream-mode-large-tables) (TRUNCATE, then Tier2 reader → SqlBulkCopy without loading the rows); the TRUNCATE branch of the optimized mode still loads the full fetch into memory.
+
 **Triggers TRUNCATE mode when:**
 - Change percentage ≥ threshold (default 40%)
 - `-truncate` flag specified in strategy
@@ -596,8 +690,8 @@ Used for tables without SysRowVersion OR when optimization not available:
 **Get SQL Feature** (right-click context menu in MainForm)
 - Copies to the clipboard a preview of everything the selected table(s) will go through, without executing anything
 - Built by `Helpers/SqlPreviewBuilder.cs` (a pure function of `TableInfo` + `AppConfiguration`, so it can be rendered/tested outside the UI)
-- **Must stay in sync** with `CopyOrchestrator.ProcessSingleTableAsync` / `ProcessTableOptimizedAsync` / `ProcessTableStandardModeAsync` / `ProcessTableSystemModeAsync` and `AxDbDataService.InsertDataAsync` / `ExecuteIncrementalDeletesAsync` / `UpdateSequenceAsync` / `DisableIndexesForLoadAsync` / `BulkInsertAsync` / `RebuildIndexesAsync` (`AppendEmptyTableLoad` renders the last three)
-- `GetPreviewRoute` reproduces the runtime routing exactly: **System → UseTruncate (skips optimization) → UseOptimizedMode → standard**, including the fallback for a SQL strategy with no `@sysRowVersionFilter` (which drops to standard inside `ProcessTableOptimizedAsync`)
+- **Must stay in sync** with `CopyOrchestrator.ProcessSingleTableAsync` / `ProcessTableOptimizedAsync` / `ProcessTableStandardModeAsync` / `ProcessTableSystemModeAsync` / `ProcessTableStreamModeAsync` and `AxDbDataService.InsertDataAsync` / `ExecuteIncrementalDeletesAsync` / `StreamInsertAsync` / `UpdateSequenceAsync` / `DisableIndexesForLoadAsync` / `BulkInsertAsync` / `RebuildIndexesAsync` (`AppendEmptyTableLoad` renders the last three), `Tier2DataService.OpenStreamReaderAsync` / `OpenChunkedStreamReaderAsync` / `Tier2ChunkedReader` (the chunk / boundary SQL comes from `StreamChunkSql`, the index list / DISABLE / REBUILD statements from `StreamIndexSql`, in both places)
+- `GetPreviewRoute` reproduces the runtime routing exactly: **System (large → Stream) → Stream → UseTruncate (skips optimization) → UseOptimizedMode → standard**, the Stream decision being the same `StreamModeRules.ShouldStream` call the runtime makes, including the fallback for a SQL strategy with no `@sysRowVersionFilter` (which drops to standard inside `ProcessTableOptimizedAsync`)
 - Header states the route and *why*, plus the inputs that drive it: Tier2 rows, effective record count, threshold %, presence of SysRowVersion/RECVERSION, saved timestamps and MaxRecId (marked "present but NOT used in this mode" when the route ignores them), AxDB TableId and sequence name
 - Branches that depend on live data are shown as labelled alternatives (TRUNCATE vs INCREMENTAL; delta comparison B1/B2/B3), while branches ruled out by the table's own properties are omitted or shown as "Skipped: …"
 - Queries match the executed statements, including the `#Tier2Control` temp table, the **three** incremental deletes, `DELETE … WHERE RecId < @MinRecId` for whole-table copies, batched `DELETE … WHERE RecId IN (…)` (5,000 per batch), trigger disable/enable, and `ALTER SEQUENCE … RESTART WITH MAX(@MaxRecId, @CurrentSeq) + 10000`
@@ -658,14 +752,14 @@ Used for tables without SysRowVersion OR when optimization not available:
 - **ReapplyStrategyForTable**: Reloads timestamps from config when processing single table via "Process Selected"
 
 ### Database Operations
-- Insert operations use transaction with rollback on error
+- The bulk insert is **not** transactional: `SqlBulkCopy` commits every 10,000-row batch. A failed or cancelled table (incl. the auto-stop on first failure) is left truncated/cleaned and partly filled until it is processed again
 - Triggers always re-enabled in finally block even on error
-- SqlBulkCopy settings: batch size 10,000 rows for inserts into a populated table; a load into a table that was just emptied uses TABLOCK and a single batch instead, so it is minimally logged — see [Index Handling on TRUNCATE-Mode Loads](#index-handling-on-truncate-mode-loads)
+- SqlBulkCopy settings: column mappings by name; batch size 10,000 rows for inserts into a populated table; an in-memory load into a table that was just emptied uses TABLOCK and a single batch instead, so it is minimally logged — see [Index Handling on TRUNCATE-Mode Loads](#index-handling-on-truncate-mode-loads). The [STREAM route](#stream-mode-large-tables) uses TableLock, BatchSize 10,000, BulkCopyTimeout 0 and EnableStreaming, and disables the table's nonclustered indexes (except FK-referenced ones) for the load and rebuilds them afterwards in every outcome
 - Connection timeout only used for Tier2 (default: 3 seconds)
 - Command timeout: Tier2 default 600 seconds, AxDB default 0 (unlimited)
 
 ### Memory & Performance
-- Memory usage: Significantly reduced with merged workflow (only N tables in memory where N = parallel workers)
+- Memory usage: Significantly reduced with merged workflow (only N tables in memory where N = parallel workers). An in-memory table costs roughly 2.4x its Tier2 size; large whole-table / TRUNCATE / System copies take the [STREAM route](#stream-mode-large-tables) and use a flat few MB regardless of size (thresholds: `StreamModeRules.MinRowsToStream` 50,000 rows / `MinSizeMBToStream` 100 MB)
 - Control queries for optimization: ~1KB per 1000 records vs ~100MB for full data
 - UI updates: Table list refreshes every 3 seconds during execution, status line updates per table completion
 - SQLDICTIONARY caching provides 10-20x speedup over individual metadata queries
@@ -702,13 +796,15 @@ Used for tables without SysRowVersion OR when optimization not available:
 
 **UI-specific modifications:**
 - MainForm uses TabControl with five tabs: "Tables" (static), "Connection-{Alias}" (dynamic), "System" (system tables copy — checkbox + list + Init button), "Saved Values" (timestamps/RecIds), "Post-Transfer Actions" (SQL scripts, backup, PowerShell)
-- Post-transfer execution chain: SQL scripts → Database Backup → PowerShell script (each step conditional on previous success)
+- Post-transfer execution chain: SQL scripts → Database Backup → PowerShell script (each step conditional on previous success); runs from `ExecuteOperationAsync`'s `finally`, after any automatic retries
+- Other Settings group (`grpCol4`): Records to copy, **Force truncate mode**, **Auto retry failed** (see [Auto Retry Failed](#auto-retry-failed)), **Execute Post-Transfer Actions**
 - DataGridView bound to `List<TableInfo>` via events from CopyOrchestrator
 - Copy strategy group buttons: **Sort** (sort strategies + save) and **Clear Saved** (clear saved values for selected strategy lines — see [Strategy Changes vs Saved Values](#strategy-changes-vs-saved-values))
 - The **Per-Table Strategy (?)** label is clickable: hovering shows the help as a tooltip, clicking opens the same text in a resizable, scrollable, copyable window (`MainForm.LblStrategyOverrides_Click`). Both read the single `MainForm.StrategyHelpText` constant in `MainForm.Designer.cs` — edit the help there and both stay in sync
 - Help text under "AxDB Backup After Transfer" is a read-only borderless TextBox (`txtBackupDatabaseHelp`), not a Label, so the example path can be selected and copied — same pattern as `txtLastBackupPath`
 - Context menu items: "Copy Table Name" and "Get SQL"
 - Error column truncates to 50 chars, full error in tooltip
+- **Est Size(MB)** before the fetch comes from `Helpers/SizeEstimate.cs` (Discover Tables and `ApplyStrategyToTable`): RecId strategies and SQL using `@recordCount` → `MIN(records to copy, Tier2 rows) × BytesPerRow`; a SQL filter without `@recordCount` has unknown selectivity → the AxDB row count (`TableInfo.AxDbRowCount`, one `GetTableRowCountsAsync` query in Discover) when the table is in sync (optimized mode), else **unknown**: `EstimatedSizeUnknown` → grid shows `?`, excluded from the "MB to copy" total, which notes "+N SQL-filtered table(s) of unknown size". Setting `EstimatedSizeMB` (e.g. with the fetched size) clears the flag.
 - Action buttons enabled/disabled based on execution state via event handlers
 - Fields to Exclude configured on Connection tab (next to System Excluded Tables)
 - **Execution Settings** on the Connection tab holds Parallel Workers and *Disable indexes over N records* plus the **Rebuild Indexes** button; the button is the only operation that is not blocked by `CheckDisabledIndexesAsync`

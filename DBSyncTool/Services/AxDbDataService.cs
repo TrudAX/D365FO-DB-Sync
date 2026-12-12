@@ -134,6 +134,9 @@ namespace DBSyncTool.Services
                       SELECT 1 FROM sys.foreign_keys fk
                       WHERE fk.referenced_object_id = i.object_id
                         AND fk.key_index_id = i.index_id)
+                  -- the PK index of a change-tracked table cannot be disabled
+                  AND NOT (i.is_primary_key = 1 AND EXISTS (
+                      SELECT 1 FROM sys.change_tracking_tables ct WHERE ct.object_id = i.object_id))
                 ORDER BY i.name";
 
             var names = new List<string>();
@@ -189,13 +192,15 @@ namespace DBSyncTool.Services
         /// them would be wrong. An index we recorded but that is enabled again (rebuilt by hand,
         /// or we were killed before the ALTER ran) drops out here, and a breadcrumb with nothing
         /// left disabled is deleted as we go.
+        ///
+        /// Also included: indexes still disabled that carry the <see cref="StreamIndexSql.MarkerName"/>
+        /// extended property - the STREAM route and the columnstore guard record ownership in
+        /// AxDB itself instead of a breadcrumb file (see <see cref="GetMarkedDisabledIndexesAsync"/>).
         /// </summary>
         public async Task<List<(string TableName, string IndexName)>> GetOwnDisabledIndexesAsync(
             CancellationToken cancellationToken)
         {
-            if (DisabledIndexStore.ListAll().Count == 0)
-                return new List<(string, string)>();  // nothing recorded: do not even connect
-
+            // Always connects: marker-owned indexes are only known to AxDB
             using var connection = new SqlConnection(_connectionString);
             await connection.OpenAsync(cancellationToken);
             return await GetOwnDisabledIndexesAsync(connection, cancellationToken);
@@ -205,15 +210,22 @@ namespace DBSyncTool.Services
         public async Task<List<(string TableName, string IndexName)>> GetOwnDisabledIndexesAsync(
             SqlConnection connection, CancellationToken cancellationToken)
         {
+            var own = new List<(string, string)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var marked in await GetMarkedDisabledIndexesAsync(connection, cancellationToken))
+            {
+                if (seen.Add($"{marked.TableName}|{marked.IndexName}"))
+                    own.Add(marked);
+            }
+
             var recorded = DisabledIndexStore.ListAll();
             if (recorded.Count == 0)
-                return new List<(string, string)>();
+                return own;
 
             var disabledNow = await GetAllDisabledIndexesAsync(connection, cancellationToken);
             var disabledSet = new HashSet<string>(
                 disabledNow.Select(d => $"{d.TableName}|{d.IndexName}"), StringComparer.OrdinalIgnoreCase);
 
-            var own = new List<(string, string)>();
             foreach (var entry in recorded)
             {
                 var stillDisabled = entry.Indexes
@@ -227,10 +239,31 @@ namespace DBSyncTool.Services
                 }
 
                 foreach (string ix in stillDisabled)
-                    own.Add((entry.TableName, ix));
+                {
+                    if (seen.Add($"{entry.TableName}|{ix}"))
+                        own.Add((entry.TableName, ix));
+                }
             }
 
             return own;
+        }
+
+        /// <summary>
+        /// Indexes still disabled with the <see cref="StreamIndexSql.MarkerName"/> marker: left
+        /// behind by an interrupted STREAM load or columnstore guard. The next STREAM run of the
+        /// table rebuilds them itself, but another route would load into the table with them
+        /// disabled - so they count as "own" for the pre-run check and Rebuild Indexes.
+        /// </summary>
+        public async Task<List<(string TableName, string IndexName)>> GetMarkedDisabledIndexesAsync(
+            SqlConnection connection, CancellationToken cancellationToken)
+        {
+            var result = new List<(string, string)>();
+            using var cmd = new SqlCommand(StreamIndexSql.ListMarkedDisabledSql, connection);
+            cmd.CommandTimeout = TriggerCommandTimeoutSeconds;
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                result.Add((reader.GetString(0), reader.GetString(1)));
+            return result;
         }
 
         /// <summary>
@@ -322,6 +355,9 @@ namespace DBSyncTool.Services
             SqlConnection connection, CancellationToken cancellationToken)
         {
             var disabled = await GetOwnDisabledIndexesAsync(connection, cancellationToken);
+            var marked = new HashSet<string>(
+                (await GetMarkedDisabledIndexesAsync(connection, cancellationToken)).Select(m => $"{m.TableName}|{m.IndexName}"),
+                StringComparer.OrdinalIgnoreCase);
             var rebuilt = new List<string>();
             var failures = new List<string>();
 
@@ -334,6 +370,21 @@ namespace DBSyncTool.Services
                     await ExecuteNonQueryAsync(sql, connection, null, cancellationToken,
                         _connectionSettings.CommandTimeout);
                     rebuilt.Add($"{table}.{index}");
+
+                    // Marker-owned (STREAM / columnstore guard): drop the marker once the index is back
+                    if (marked.Contains($"{table}|{index}"))
+                    {
+                        try
+                        {
+                            await ExecuteNonQueryAsync(StreamIndexSql.DropMarker(table, index), connection, null,
+                                CancellationToken.None, TriggerCommandTimeoutSeconds);
+                        }
+                        catch (Exception dropEx)
+                        {
+                            // Harmless: a marker on an enabled index is dropped by the next STREAM run
+                            _logger($"[AxDB] {table}.{index}: rebuilt, but the marker could not be dropped - {dropEx.Message}");
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -437,6 +488,8 @@ namespace DBSyncTool.Services
             _logger($"[AxDB SQL] {disableTriggersSql}");
             await ExecuteNonQueryAsync(disableTriggersSql, connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
 
+            var columnstoreToRebuild = new List<StreamIndex>();  // disabled for the bulk insert (SQL Server bug), rebuilt in every outcome
+            bool succeeded = false;
             try
             {
                 // Step 2: Truncate (falls back to DELETE if referenced by FK/view)
@@ -455,8 +508,17 @@ namespace DBSyncTool.Services
                         tableInfo, tableInfo.CachedData.Rows.Count, connection, cancellationToken);
 
                     _logger($"[AxDB] Bulk inserting {tableInfo.CachedData.Rows.Count} rows into {tableInfo.TableName}");
+                    await DisableColumnstoreForBulkLoadAsync(tableInfo.TableName, connection, columnstoreToRebuild, cancellationToken);
                     await BulkInsertAsync(tableInfo.CachedData, tableInfo.TableName, true, connection, cancellationToken);
                     rowCount = tableInfo.CachedData.Rows.Count;
+
+                    if (columnstoreToRebuild.Count > 0)
+                    {
+                        var rebuildFailures = await RebuildIndexesAsync(tableInfo.TableName, columnstoreToRebuild, connection, new StreamInsertResult());
+                        columnstoreToRebuild.Clear();
+                        if (rebuildFailures.Count > 0)
+                            throw new IndexRebuildException(string.Join(" | ", rebuildFailures), null);
+                    }
                 }
                 insertStopwatch.Stop();
                 tableInfo.InsertTimeSeconds = (decimal)insertStopwatch.Elapsed.TotalSeconds;
@@ -464,6 +526,7 @@ namespace DBSyncTool.Services
                 await RebuildIndexesAsync(tableInfo.TableName, disabledIndexes, connection, cancellationToken);
                 disabledIndexes = new List<string>();
 
+                succeeded = true;
                 return rowCount;
             }
             finally
@@ -472,17 +535,569 @@ namespace DBSyncTool.Services
                 // silently drop uniqueness enforcement on the table
                 await TryRebuildAfterFailureAsync(tableInfo.TableName, disabledIndexes, connection);
 
-                // Always re-enable triggers, even on error/cancellation
+                if (!succeeded)
+                    await RebuildColumnstoreAfterFailureAsync(tableInfo.TableName, columnstoreToRebuild);
+
+                // Always re-enable triggers, even on error/cancellation (fresh connection when a
+                // fatal error closed the session)
                 try
                 {
-                    await ExecuteNonQueryAsync($"ALTER TABLE [{tableInfo.TableName}] ENABLE TRIGGER ALL", connection, null,
-                        CancellationToken.None, TriggerCommandTimeoutSeconds);
+                    await EnableTriggersAfterFailureAsync(tableInfo.TableName, connection);
                 }
                 catch
                 {
                     // Ignore errors when re-enabling triggers
                 }
             }
+        }
+
+        /// <summary>Outcome of <see cref="StreamInsertAsync"/> (index handling, for the log / timings).</summary>
+        public sealed class StreamInsertResult
+        {
+            public int IndexesDisabled { get; set; }          // disabled by this run
+            public int IndexesPreDisabled { get; set; }       // disabled + DBSyncTool marker (interrupted run) - rebuilt too
+            public int IndexesLeftDisabled { get; set; }      // disabled without marker = D365's own, never touched
+            public int IndexesKeptForForeignKeys { get; set; }
+            public int IndexesRebuilt { get; set; }
+            public double DisableSeconds { get; set; }
+            public double RebuildSeconds { get; set; }
+            public int Resumes { get; set; }                  // bulk insert continued after the last committed RecId
+        }
+
+        /// <summary>
+        /// MAX(RECID) and row count of the rows a failed STREAM bulk insert left committed
+        /// (null RecId: nothing committed). Reads the table (the RECID index is disabled during the load).
+        /// </summary>
+        private async Task<(long? LastRecId, long Rows)> GetCommittedRecIdRangeAsync(
+            string tableName, SqlConnection connection, CancellationToken cancellationToken)
+        {
+            string sql = $"SELECT MAX([RECID]), COUNT_BIG(*) FROM [{tableName}]";
+            _logger($"[AxDB SQL] {sql}");
+            using var command = new SqlCommand(sql, connection) { CommandTimeout = _connectionSettings.CommandTimeout };
+            using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            return (reader.IsDBNull(0) ? null : reader.GetInt64(0), reader.GetInt64(1));
+        }
+
+        /// <summary>
+        /// Thrown when a nonclustered index disabled for a STREAM load cannot be rebuilt (e.g. a
+        /// unique index finds duplicates). The message names the index and the SQL to fix it.
+        /// </summary>
+        public sealed class IndexRebuildException : Exception
+        {
+            public IndexRebuildException(string message, Exception? inner) : base(message, inner) { }
+        }
+
+        private sealed record StreamIndex(string Name, bool IsUnique, string KeyColumns);
+
+        /// <summary>
+        /// STREAM route: disable triggers → TRUNCATE (DELETE fallback) → disable the enabled
+        /// nonclustered indexes (not those referenced by a foreign key) → SqlBulkCopy straight
+        /// from <paramref name="source"/> (a streaming Tier2 reader, never materialized) →
+        /// REBUILD exactly the disabled indexes (incl. ones left disabled by an earlier crash) →
+        /// enable triggers → optional sequence update.
+        /// The index rebuild and the trigger re-enable run in EVERY outcome (success, AxDB or
+        /// Tier2 error, Stop) without the cancellation token, on a fresh connection when the bulk
+        /// copy left the original one unusable. A failed rebuild ends the table with an
+        /// <see cref="IndexRebuildException"/> (other indexes are still rebuilt).
+        /// No transaction: like the in-memory bulk insert, every 10,000-row batch commits on its
+        /// own, so a failure leaves a partial table - a retry starts with the TRUNCATE again.
+        /// TableLock (bulk update lock on the freshly truncated table, allows minimal logging)
+        /// and BulkCopyTimeout 0 (the duration is set by the Tier2 read speed, not by AxDB).
+        /// Sets DeleteTimeSeconds (TRUNCATE) and InsertTimeSeconds (index disable + bulk copy
+        /// incl. the time spent waiting for Tier2 - the caller splits that off - + rebuild + sequence).
+        /// </summary>
+        public async Task<StreamInsertResult> StreamInsertAsync(
+            TableInfo tableInfo,
+            IDataReader source,
+            bool updateSequence,
+            Action<long>? progress,
+            CancellationToken cancellationToken)
+        {
+            string t = tableInfo.TableName;
+            var result = new StreamInsertResult();
+            var toRebuild = new List<StreamIndex>();
+            var connection = new SqlConnection(_connectionString);
+
+            try
+            {
+                await connection.OpenAsync(cancellationToken);
+
+                string disableTriggersSql = $"ALTER TABLE [{t}] DISABLE TRIGGER ALL";
+                _logger($"[AxDB SQL] {disableTriggersSql}");
+                await ExecuteNonQueryAsync(disableTriggersSql, connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+
+                Exception? failure = null;
+                var insertStopwatch = new Stopwatch();
+                try
+                {
+                    var deleteStopwatch = Stopwatch.StartNew();
+                    await TruncateWithFallbackAsync(t, connection, null, cancellationToken);
+                    deleteStopwatch.Stop();
+                    tableInfo.DeleteTimeSeconds = (decimal)deleteStopwatch.Elapsed.TotalSeconds;
+
+                    insertStopwatch.Start();
+                    // Same setting as the in-memory TRUNCATE-mode loads ("Disable indexes over N
+                    // records", 0 = off). The row count is not known before the stream ends, so
+                    // the expected rows decide (StreamModeRules.ExpectedRows).
+                    long expectedRows = StreamModeRules.ExpectedRows(tableInfo);
+                    int threshold = tableInfo.DisableIndexesThreshold;
+                    bool disableForLoad = threshold > 0 && expectedRows >= threshold;
+                    if (!disableForLoad)
+                    {
+                        _logger($"[AxDB] {t}: nonclustered indexes stay enabled for the load " +
+                                (threshold <= 0
+                                    ? "(Disable indexes over N records = 0)"
+                                    : $"({expectedRows:N0} expected rows < {threshold:N0} threshold)"));
+                    }
+                    await DisableNonclusteredIndexesAsync(t, connection, toRebuild, result, disableForLoad, cancellationToken);
+                    // Normally a no-op here (the SYSROWVERSION indexes were just disabled), but it also
+                    // rebuilds columnstore indexes left disabled by an interrupted in-memory load
+                    await DisableColumnstoreForBulkLoadAsync(t, connection, toRebuild, cancellationToken);
+
+                    _logger($"[AxDB] Streaming bulk insert into {t} (TableLock, batch size 10,000, no transaction)");
+                    var rewindable = source as StreamingDataReader;
+                    long committedBefore = 0;   // rows already in AxDB when this attempt started (after a resume)
+                    for (int resume = 0; ; resume++)
+                    {
+                        try
+                        {
+                            using var bulkCopy = new SqlBulkCopy(connection, SqlBulkCopyOptions.TableLock, null);
+                            bulkCopy.DestinationTableName = t;
+                            bulkCopy.BatchSize = 10000;
+                            bulkCopy.BulkCopyTimeout = 0;
+                            bulkCopy.EnableStreaming = true;
+
+                            for (int i = 0; i < source.FieldCount; i++)
+                            {
+                                string name = source.GetName(i);
+                                bulkCopy.ColumnMappings.Add(name, name);
+                            }
+
+                            if (progress != null)
+                            {
+                                long offset = committedBefore;
+                                bulkCopy.NotifyAfter = StreamModeRules.ProgressEveryRows;
+                                bulkCopy.SqlRowsCopied += (_, e) => progress(offset + e.RowsCopied);
+                            }
+
+                            await bulkCopy.WriteToServerAsync(source, cancellationToken);
+                            break;
+                        }
+                        catch (Exception ex) when (resume < BulkInsertSchemaChangeRetry.MaxResumes &&
+                                                   !cancellationToken.IsCancellationRequested &&
+                                                   rewindable is { CanRewind: true, SourceException: null } &&
+                                                   BulkInsertSchemaChangeRetry.IsSchemaChangeError(ex.Message))
+                        {
+                            // The batches before the aborted one are committed, in ascending RecId order:
+                            // continue after the last committed row - indexes stay disabled, no TRUNCATE.
+                            // The aborted bulk copy can leave the connection unusable: use a fresh one.
+                            try { SqlConnection.ClearPool(connection); } catch { }
+                            connection.Dispose();
+                            connection = new SqlConnection(_connectionString);
+                            await connection.OpenAsync(cancellationToken);
+
+                            var (lastRecId, committedRows) = await GetCommittedRecIdRangeAsync(t, connection, cancellationToken);
+                            int delay = BulkInsertSchemaChangeRetry.DelayFor(resume + 1);
+                            result.Resumes++;
+                            _logger($"[AxDB] {t}: bulk insert broken by a concurrent change of the table ({ex.Message}) with {committedRows:N0} rows committed - " +
+                                    $"resume {resume + 1}/{BulkInsertSchemaChangeRetry.MaxResumes} in {delay}s, continuing after " +
+                                    (lastRecId.HasValue ? $"RecId {lastRecId}" : "the start") + " (no TRUNCATE, indexes stay disabled)");
+                            await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
+                            rewindable.RewindAfter(lastRecId, committedRows);
+                            committedBefore = committedRows;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+
+                // ---- Every outcome from here on: rebuild the disabled indexes, re-enable triggers ----
+                var rebuildFailures = new List<string>();
+                try
+                {
+                    if (failure != null || connection.State != ConnectionState.Open)
+                    {
+                        // An aborted bulk copy can leave the connection unusable: close it for good
+                        // (ClearPool ends the server session) and continue on a fresh one
+                        try { SqlConnection.ClearPool(connection); } catch { }
+                        connection.Dispose();
+                        connection = new SqlConnection(_connectionString);
+                        await connection.OpenAsync(CancellationToken.None);
+                    }
+
+                    if (toRebuild.Count > 0)
+                    {
+                        if (failure != null)
+                            _logger($"[AxDB] {t}: rebuilding {toRebuild.Count} disabled indexes after cancel/failure");
+                        rebuildFailures = await RebuildIndexesAsync(t, toRebuild, connection, result);
+                    }
+
+                    string enableTriggersSql = $"ALTER TABLE [{t}] ENABLE TRIGGER ALL";
+                    _logger($"[AxDB SQL] {enableTriggersSql}");
+                    await ExecuteNonQueryAsync(enableTriggersSql, connection, null, CancellationToken.None, TriggerCommandTimeoutSeconds);
+                }
+                catch (Exception cleanupEx) when (failure != null)
+                {
+                    // Keep the original error; say exactly what is left to do by hand
+                    string left = toRebuild.Count > result.IndexesRebuilt
+                        ? " Run for every disabled index: " + string.Join(" ; ", toRebuild.Select(i => StreamIndexSql.Rebuild(t, i.Name))) + " ;"
+                        : "";
+                    string message = $"Cleanup after the failed load of {t} failed ({cleanupEx.Message}).{left} ALTER TABLE [{t}] ENABLE TRIGGER ALL";
+                    _logger($"[AxDB] ERROR: {message}");
+                    rebuildFailures.Add(message);
+                }
+
+                if (failure != null)
+                {
+                    if (rebuildFailures.Count > 0 && failure is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                        throw new IndexRebuildException(failure.Message + " | " + string.Join(" | ", rebuildFailures), failure);
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                }
+
+                if (updateSequence)
+                    await UpdateSequenceAsync(tableInfo, connection, null, cancellationToken);
+
+                insertStopwatch.Stop();
+                tableInfo.InsertTimeSeconds = (decimal)insertStopwatch.Elapsed.TotalSeconds;
+
+                if (rebuildFailures.Count > 0)
+                    throw new IndexRebuildException(string.Join(" | ", rebuildFailures), null);
+
+                return result;
+            }
+            finally
+            {
+                connection.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Disables every enabled nonclustered rowstore index of the (empty) table except those a
+        /// foreign key references. Each one first gets the DBSyncTool marker (extended property
+        /// StreamIndexSql.MarkerName), then ALTER INDEX ... DISABLE. Disabled indexes WITH the
+        /// marker are leftovers of an interrupted run and are rebuilt too; disabled indexes
+        /// WITHOUT it are disabled by D365 on purpose (configuration keys, index tuning) and are
+        /// never touched. A stale marker on an enabled index (interrupted between marker and
+        /// DISABLE, or between REBUILD and marker drop) is removed first.
+        /// <paramref name="toRebuild"/> is filled as it goes, so a failure halfway still rebuilds
+        /// what was disabled. With <paramref name="disableForLoad"/> false (below the Disable
+        /// indexes threshold, or switched off) no index is disabled, but leftovers are still
+        /// rebuilt and stale markers removed.
+        /// </summary>
+        private async Task DisableNonclusteredIndexesAsync(string tableName, SqlConnection connection,
+            List<StreamIndex> toRebuild, StreamInsertResult result, bool disableForLoad, CancellationToken cancellationToken)
+        {
+            var sw = Stopwatch.StartNew();
+            var candidates = new List<StreamIndex>();
+            var keptForFk = new List<string>();
+            var keptForChangeTracking = new List<string>();
+            var leftovers = new List<string>();
+            var d365Disabled = new List<string>();
+            var staleMarkers = new List<string>();
+
+            using (var command = new SqlCommand(StreamIndexSql.ListIndexesSql, connection))
+            {
+                command.Parameters.AddWithValue("@Table", StreamIndexSql.QualifiedTable(tableName));
+                command.CommandTimeout = TriggerCommandTimeoutSeconds;
+                using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var index = new StreamIndex(reader.GetString(0), reader.GetBoolean(2), reader.IsDBNull(4) ? "" : reader.GetString(4));
+                    bool disabled = reader.GetBoolean(1);
+                    bool fkReferenced = reader.GetInt32(3) == 1;
+                    bool marked = reader.GetInt32(5) == 1;
+                    // SQL Server refuses to disable the primary key index of a change-tracked
+                    // table (change tracking needs the PK constraint) - keep it enabled
+                    bool changeTrackingPk = reader.GetInt32(6) == 1;
+
+                    if (disabled && marked)
+                    {
+                        toRebuild.Add(index);
+                        leftovers.Add(index.Name);
+                    }
+                    else if (disabled)
+                    {
+                        d365Disabled.Add(index.Name);
+                    }
+                    else
+                    {
+                        if (marked)
+                            staleMarkers.Add(index.Name);
+                        if (fkReferenced)
+                            keptForFk.Add(index.Name);
+                        else if (changeTrackingPk)
+                            keptForChangeTracking.Add(index.Name);
+                        else
+                            candidates.Add(index);
+                    }
+                }
+            }
+
+            if (leftovers.Count > 0)
+                _logger($"[AxDB] {tableName}: {leftovers.Count} nonclustered index(es) still disabled by an interrupted DBSyncTool run (marker {StreamIndexSql.MarkerName}) - rebuilt after the load too: {string.Join(", ", leftovers)}");
+            if (d365Disabled.Count > 0)
+                _logger($"[AxDB] {tableName}: left disabled (not disabled by DBSyncTool): {string.Join(", ", d365Disabled)}");
+            if (keptForFk.Count > 0)
+                _logger($"[AxDB] {tableName}: kept enabled (referenced by a foreign key): {string.Join(", ", keptForFk)}");
+            if (keptForChangeTracking.Count > 0)
+                _logger($"[AxDB] {tableName}: kept enabled (primary key of a change-tracked table): {string.Join(", ", keptForChangeTracking)}");
+
+            foreach (var name in staleMarkers)
+            {
+                _logger($"[AxDB] {tableName}: removing stale marker from enabled index {name}");
+                await ExecuteNonQueryAsync(StreamIndexSql.DropMarker(tableName, name), connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+            }
+
+            if (!disableForLoad)
+                candidates.Clear();
+
+            string stamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+            foreach (var index in candidates)
+            {
+                // Marker first: from here on the index is ours, even if the process dies
+                await ExecuteNonQueryAsync(StreamIndexSql.AddMarker(tableName, index.Name, stamp), connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+                toRebuild.Add(index);
+                await ExecuteNonQueryAsync(StreamIndexSql.Disable(tableName, index.Name), connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+                result.IndexesDisabled++;
+            }
+
+            sw.Stop();
+            result.IndexesPreDisabled = leftovers.Count;
+            result.IndexesLeftDisabled = d365Disabled.Count;
+            result.IndexesKeptForForeignKeys = keptForFk.Count;
+            result.DisableSeconds = sw.Elapsed.TotalSeconds;
+            _logger($"[AxDB] {tableName}: disabled {result.IndexesDisabled} nonclustered index(es) for the load in {sw.Elapsed.TotalSeconds:F2}s " +
+                    $"(marker {StreamIndexSql.MarkerName} + ALTER INDEX ... DISABLE; rebuilt after the load)");
+        }
+
+        /// <summary>
+        /// Workaround for a SQL Server 2019 bug: SqlBulkCopy into a table that has an enabled
+        /// nonclustered columnstore index AND an enabled nonclustered rowstore index containing a
+        /// rowversion column (D365's SYSROWVERSION indexes) fails with assertion 3624 and kills
+        /// the session. Called right before every bulk copy into an AxDB table; for such a table
+        /// each enabled columnstore index first gets the DBSyncTool marker, then ALTER INDEX ...
+        /// DISABLE (cheap: rebuilding a columnstore index of 500,000 rows takes seconds). Like the
+        /// STREAM route's rowstore indexes: disabled WITH the marker = leftover of an interrupted
+        /// run → rebuilt too; disabled WITHOUT it = D365's own → never touched; a stale marker on
+        /// an enabled index is dropped. <paramref name="toRebuild"/> is filled as it goes; the
+        /// caller rebuilds it in every outcome (<see cref="RebuildIndexesAsync"/>).
+        /// </summary>
+        private async Task DisableColumnstoreForBulkLoadAsync(string tableName, SqlConnection connection,
+            List<StreamIndex> toRebuild, CancellationToken cancellationToken, SqlTransaction? transaction = null)
+        {
+            var toDisable = new List<string>();
+            var staleMarkers = new List<string>();
+            var leftovers = new List<string>();
+
+            using (var command = new SqlCommand(StreamIndexSql.ListColumnstoreSql, connection, transaction))
+            {
+                command.Parameters.AddWithValue("@Table", StreamIndexSql.QualifiedTable(tableName));
+                command.CommandTimeout = TriggerCommandTimeoutSeconds;
+                using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    string name = reader.GetString(0);
+                    bool disabled = reader.GetBoolean(1);
+                    bool marked = reader.GetInt32(2) == 1;
+                    bool rowversionIndexEnabled = reader.GetInt32(3) == 1;
+
+                    if (disabled && marked)
+                        leftovers.Add(name);
+                    else if (!disabled)
+                    {
+                        if (marked)
+                            staleMarkers.Add(name);
+                        if (rowversionIndexEnabled)
+                            toDisable.Add(name);
+                    }
+                    // disabled without the marker: disabled by D365 - never touched
+                }
+            }
+
+            if (leftovers.Count == 0 && toDisable.Count == 0 && staleMarkers.Count == 0)
+                return;
+
+            foreach (var name in leftovers)
+                toRebuild.Add(new StreamIndex(name, false, ""));
+            if (leftovers.Count > 0)
+                _logger($"[AxDB] {tableName}: columnstore index(es) still disabled by an interrupted DBSyncTool run (marker {StreamIndexSql.MarkerName}) - rebuilt after the load: {string.Join(", ", leftovers)}");
+
+            foreach (var name in staleMarkers)
+            {
+                _logger($"[AxDB] {tableName}: removing stale marker from enabled columnstore index {name}");
+                await ExecuteNonQueryAsync(StreamIndexSql.DropMarker(tableName, name), connection, transaction, cancellationToken, TriggerCommandTimeoutSeconds);
+            }
+
+            string stamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+            foreach (var name in toDisable)
+            {
+                // Marker first: from here on the index is ours, even if the process dies
+                await ExecuteNonQueryAsync(StreamIndexSql.AddMarker(tableName, name, stamp), connection, transaction, cancellationToken, TriggerCommandTimeoutSeconds);
+                toRebuild.Add(new StreamIndex(name, false, ""));
+                await ExecuteNonQueryAsync(StreamIndexSql.Disable(tableName, name), connection, transaction, cancellationToken, TriggerCommandTimeoutSeconds);
+            }
+            if (toDisable.Count > 0)
+                _logger($"[AxDB] {tableName}: columnstore index(es) disabled for the bulk insert, rebuilt afterwards: {string.Join(", ", toDisable)} " +
+                        "(SQL Server bug: bulk insert into a table with a nonclustered columnstore index and a SYSROWVERSION index fails with error 3624)");
+        }
+
+        /// <summary>
+        /// <see cref="DisableColumnstoreForBulkLoadAsync"/> for the INCREMENTAL route, whose deletes
+        /// and bulk insert run in ONE transaction: marker and DISABLE are part of that transaction,
+        /// so a rollback (also the one SQL Server does when the bug kills the session) re-enables
+        /// the index by itself. Returns the indexes to pass to
+        /// <see cref="RebuildColumnstoreInTransactionAsync"/> after the bulk insert.
+        /// </summary>
+        public async Task<List<string>> DisableColumnstoreInTransactionAsync(string tableName, SqlConnection connection,
+            SqlTransaction transaction, CancellationToken cancellationToken)
+        {
+            var toRebuild = new List<StreamIndex>();
+            await DisableColumnstoreForBulkLoadAsync(tableName, connection, toRebuild, cancellationToken, transaction);
+            return toRebuild.Select(i => i.Name).ToList();
+        }
+
+        /// <summary>
+        /// Rebuilds the columnstore indexes of <see cref="DisableColumnstoreInTransactionAsync"/>
+        /// inside the same transaction and drops their markers. An error propagates - the caller
+        /// rolls back, which also undoes the DISABLE.
+        /// </summary>
+        public async Task RebuildColumnstoreInTransactionAsync(string tableName, IReadOnlyCollection<string> indexNames,
+            SqlConnection connection, SqlTransaction transaction)
+        {
+            if (indexNames.Count == 0)
+                return;
+
+            var sw = Stopwatch.StartNew();
+            foreach (var name in indexNames)
+            {
+                var indexSw = Stopwatch.StartNew();
+                string sql = StreamIndexSql.Rebuild(tableName, name);
+                await ExecuteNonQueryAsync(sql, connection, transaction, CancellationToken.None, StreamIndexSql.RebuildCommandTimeoutSeconds);
+                _logger($"[AxDB SQL] {sql}   ({indexSw.Elapsed.TotalSeconds:F2}s)");
+                await ExecuteNonQueryAsync(StreamIndexSql.DropMarker(tableName, name), connection, transaction, CancellationToken.None, TriggerCommandTimeoutSeconds);
+            }
+            _logger($"[AxDB] {tableName}: rebuilt {indexNames.Count} columnstore index(es) in {sw.Elapsed.TotalSeconds:F2}s");
+        }
+
+        /// <summary>
+        /// Rebuilds the columnstore indexes <see cref="DisableColumnstoreForBulkLoadAsync"/>
+        /// disabled, after a FAILED or cancelled in-memory bulk insert: on a fresh connection (the
+        /// bug kills the session; a cancelled bulk copy can leave the connection unusable), without
+        /// the cancellation token. Never throws - the original error stays what the table reports;
+        /// an index that still fails keeps its marker and is rebuilt by the next load of the table.
+        /// </summary>
+        private async Task RebuildColumnstoreAfterFailureAsync(string tableName, List<StreamIndex> toRebuild)
+        {
+            if (toRebuild.Count == 0)
+                return;
+
+            _logger($"[AxDB] {tableName}: rebuilding {toRebuild.Count} disabled columnstore index(es) after cancel/failure");
+            try
+            {
+                using var fresh = new SqlConnection(_connectionString);
+                await fresh.OpenAsync(CancellationToken.None);
+                await RebuildIndexesAsync(tableName, toRebuild, fresh, new StreamInsertResult());
+            }
+            catch (Exception ex)
+            {
+                _logger($"[AxDB] ERROR: {tableName}: columnstore index rebuild after the failure failed ({ex.Message}) - run: " +
+                        string.Join(" ; ", toRebuild.Select(i => StreamIndexSql.Rebuild(tableName, i.Name))));
+            }
+            toRebuild.Clear();
+        }
+
+        /// <summary>
+        /// ALTER TABLE ... ENABLE TRIGGER ALL without the cancellation token, on
+        /// <paramref name="connection"/> or - when a fatal error closed that session - on a fresh one.
+        /// </summary>
+        private async Task EnableTriggersAfterFailureAsync(string tableName, SqlConnection connection)
+        {
+            string sql = $"ALTER TABLE [{tableName}] ENABLE TRIGGER ALL";
+            if (connection.State == ConnectionState.Open)
+            {
+                await ExecuteNonQueryAsync(sql, connection, null, CancellationToken.None, TriggerCommandTimeoutSeconds);
+                return;
+            }
+
+            using var fresh = new SqlConnection(_connectionString);
+            await fresh.OpenAsync(CancellationToken.None);
+            await ExecuteNonQueryAsync(sql, fresh, null, CancellationToken.None, TriggerCommandTimeoutSeconds);
+        }
+
+        /// <summary>
+        /// ALTER INDEX ... REBUILD for each index, one after the other, without the cancellation
+        /// token (generous timeout), then its DBSyncTool marker is dropped (kept when the rebuild
+        /// fails, so the next STREAM run rebuilds it). A connection lost on the way is replaced and the index
+        /// retried once; any other error is collected (message names the index and the fix SQL)
+        /// and the remaining indexes are still rebuilt.
+        /// </summary>
+        private async Task<List<string>> RebuildIndexesAsync(string tableName, List<StreamIndex> indexes,
+            SqlConnection connection, StreamInsertResult result)
+        {
+            var failures = new List<string>();
+            var sw = Stopwatch.StartNew();
+            var current = connection;
+            SqlConnection? replacement = null;
+
+            try
+            {
+                foreach (var index in indexes)
+                {
+                    string sql = StreamIndexSql.Rebuild(tableName, index.Name);
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        var indexSw = Stopwatch.StartNew();
+                        try
+                        {
+                            await ExecuteNonQueryAsync(sql, current, null, CancellationToken.None, StreamIndexSql.RebuildCommandTimeoutSeconds);
+                            result.IndexesRebuilt++;
+                            _logger($"[AxDB SQL] {sql}   ({indexSw.Elapsed.TotalSeconds:F2}s)");
+                            try
+                            {
+                                await ExecuteNonQueryAsync(StreamIndexSql.DropMarker(tableName, index.Name), current, null, CancellationToken.None, TriggerCommandTimeoutSeconds);
+                            }
+                            catch (Exception markerEx)
+                            {
+                                // Harmless: the index is enabled; the next STREAM run removes the stale marker
+                                _logger($"[AxDB] WARNING: {tableName}: index {index.Name} rebuilt, but its marker could not be removed: {markerEx.Message}");
+                            }
+                            break;
+                        }
+                        catch (Exception ex) when (attempt == 1 && current.State != ConnectionState.Open)
+                        {
+                            _logger($"[AxDB] {tableName}: connection lost during index rebuild ({ex.Message}) - retrying on a new connection");
+                            replacement?.Dispose();
+                            replacement = new SqlConnection(_connectionString);
+                            await replacement.OpenAsync(CancellationToken.None);
+                            current = replacement;
+                        }
+                        catch (Exception ex)
+                        {
+                            string fix = index.IsUnique && !string.IsNullOrEmpty(index.KeyColumns)
+                                ? $"find the duplicates with: {StreamIndexSql.DuplicateCheck(tableName, index.KeyColumns)} ; remove them, then run: {sql}"
+                                : $"fix the cause, then run: {sql}";
+                            string message = $"Index {StreamIndexSql.Quote(index.Name)} on {tableName} could not be rebuilt after the load and stays DISABLED " +
+                                             $"({(ex is SqlException se ? $"SqlException {se.Number}: " : "")}{ex.Message.Trim()}) - {fix}";
+                            failures.Add(message);
+                            _logger($"[AxDB] ERROR: {message}");
+                            break;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                replacement?.Dispose();
+            }
+
+            sw.Stop();
+            result.RebuildSeconds = sw.Elapsed.TotalSeconds;
+            _logger($"[AxDB] {tableName}: rebuilt {result.IndexesRebuilt} of {indexes.Count} nonclustered index(es) in {sw.Elapsed.TotalSeconds:F2}s" +
+                    (failures.Count > 0 ? $" - {failures.Count} FAILED" : ""));
+            return failures;
         }
 
         /// <summary>
@@ -510,6 +1125,7 @@ namespace DBSyncTool.Services
             DataTable? filteredDataToDispose = null;  // Track filtered DataTable for disposal - declared outside try for catch block access
             var disabledIndexes = new List<string>();  // Indexes this load turned off - must be rebuilt in every exit path
             bool tableEmptied = false;                 // True once the table has been truncated/emptied
+            var columnstoreToRebuild = new List<StreamIndex>();  // disabled for the bulk insert (SQL Server bug), rebuilt in every outcome
 
             try
             {
@@ -671,7 +1287,19 @@ namespace DBSyncTool.Services
                             tableInfo, dataToInsert.Rows.Count, connection, cancellationToken);
                     }
 
+                    // After DisableIndexesForLoadAsync: when that already disabled the rowversion
+                    // index, the columnstore guard has nothing left to do
+                    await DisableColumnstoreForBulkLoadAsync(tableInfo.TableName, connection, columnstoreToRebuild, cancellationToken);
+
                     await BulkInsertAsync(dataToInsert, tableInfo.TableName, tableEmptied, connection, cancellationToken);
+
+                    if (columnstoreToRebuild.Count > 0)
+                    {
+                        var rebuildFailures = await RebuildIndexesAsync(tableInfo.TableName, columnstoreToRebuild, connection, new StreamInsertResult());
+                        columnstoreToRebuild.Clear();
+                        if (rebuildFailures.Count > 0)
+                            throw new IndexRebuildException(string.Join(" | ", rebuildFailures), null);
+                    }
                 }
 
                 insertStopwatch.Stop();
@@ -702,14 +1330,15 @@ namespace DBSyncTool.Services
                 // Put the indexes back first - a half-loaded table with disabled unique indexes
                 // is far worse than a half-loaded table
                 await TryRebuildAfterFailureAsync(tableInfo.TableName, disabledIndexes, connection);
+                await RebuildColumnstoreAfterFailureAsync(tableInfo.TableName, columnstoreToRebuild);
 
                 // Always try to re-enable triggers on error. Use CancellationToken.None so this
                 // still runs when the operation was cancelled, but keep a finite timeout so it
-                // cannot hang the worker.
+                // cannot hang the worker. A fatal error (e.g. the columnstore bug) closes the
+                // session - then a fresh connection is used.
                 try
                 {
-                    await ExecuteNonQueryAsync($"ALTER TABLE [{tableInfo.TableName}] ENABLE TRIGGER ALL", connection, null,
-                        CancellationToken.None, TriggerCommandTimeoutSeconds);
+                    await EnableTriggersAfterFailureAsync(tableInfo.TableName, connection);
                 }
                 catch
                 {
@@ -1338,6 +1967,33 @@ namespace DBSyncTool.Services
 
             await connection.OpenAsync(cancellationToken);
             return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken));
+        }
+
+        /// <summary>
+        /// Row count of every user table in AxDB (one query on sys.dm_db_partition_stats), keyed
+        /// by table name (case-insensitive). Used as the size proxy for SQL-filter estimates.
+        /// </summary>
+        public async Task<Dictionary<string, long>> GetTableRowCountsAsync(CancellationToken cancellationToken)
+        {
+            const string sql = @"
+                SELECT o.name, SUM(s.row_count)
+                FROM sys.dm_db_partition_stats s
+                INNER JOIN sys.objects o ON o.object_id = s.object_id
+                WHERE o.type = 'U' AND s.index_id IN (0, 1)
+                GROUP BY o.name";
+
+            var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+            using var connection = new SqlConnection(_connectionString);
+            using var command = new SqlCommand(sql, connection);
+            command.CommandTimeout = _connectionSettings.CommandTimeout;
+
+            await connection.OpenAsync(cancellationToken);
+            using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                result[reader.GetString(0)] = Convert.ToInt64(reader.GetValue(1));
+
+            return result;
         }
 
         /// <summary>

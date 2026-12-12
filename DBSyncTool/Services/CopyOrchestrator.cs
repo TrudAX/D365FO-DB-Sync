@@ -134,6 +134,12 @@ namespace DBSyncTool.Services
                 var combinedExclusions = CombineExclusionPatterns(_config.TablesToExclude, _config.SystemExcludedTables);
                 var exclusionPatterns = GetPatterns(combinedExclusions);
 
+                // AxDB row counts: size proxy for SQL-filter estimates of tables already in sync
+                // (see SizeEstimate). One cheap query, only when SQL strategies exist.
+                Dictionary<string, long>? axDbRowCounts = null;
+                if (strategyOverrides.Values.Any(s => s.StrategyType == CopyStrategyType.Sql))
+                    axDbRowCounts = await _axDbService.GetTableRowCountsAsync(cancellationToken);
+
                 var excludedFields = GetExcludedFieldsMap(_config.FieldsToExclude);
 
                 int skipped = 0;
@@ -249,12 +255,6 @@ namespace DBSyncTool.Services
                         _ => _config.DefaultRecordCount  // Fallback
                     };
 
-                    // Calculate estimated size in MB using minimum of RecordsToCopy and Tier2RowCount
-                    long recordsForCalculation = Math.Min(recordsToCopy, rowCount);
-                    decimal estimatedSizeMB = bytesPerRow > 0 && recordsForCalculation > 0
-                        ? (decimal)bytesPerRow * recordsForCalculation / 1_000_000m
-                        : 0;
-
                     // Check if optimized mode can be used (SysRowVersion optimization)
                     bool hasSysRowVersion = copyableFields
                         .Any(f => f.Equals("SYSROWVERSION", StringComparison.OrdinalIgnoreCase));
@@ -263,6 +263,11 @@ namespace DBSyncTool.Services
                     byte[]? axdbTs = _timestampManager.GetAxDBTimestamp(tableName);
 
                     bool useOptimizedMode = hasSysRowVersion && tier2Ts != null && axdbTs != null;
+
+                    // SQL filters: unknown size (or AxDB count when in sync) instead of the whole Tier2 table
+                    long? axDbRows = axDbRowCounts != null && axDbRowCounts.TryGetValue(tableName, out var axCount) ? axCount : null;
+                    decimal? sizeEstimate = SizeEstimate.EstimateMB(strategy.StrategyType, strategy.SqlTemplate,
+                        recordsToCopy, rowCount, bytesPerRow, axDbRows, useOptimizedMode);
 
                     // Create TableInfo
                     var tableInfo = new TableInfo
@@ -279,7 +284,9 @@ namespace DBSyncTool.Services
                         Tier2SizeGB = sizeGB,
                         BytesPerRow = bytesPerRow,
                         RecordsToCopy = recordsToCopy,
-                        EstimatedSizeMB = estimatedSizeMB,
+                        EstimatedSizeMB = sizeEstimate ?? 0,
+                        EstimatedSizeUnknown = sizeEstimate == null,   // after EstimatedSizeMB (its setter clears the flag)
+                        AxDbRowCount = axDbRows,
                         FetchSql = fetchSql,
                         CopyableFields = copyableFields,
                         Status = TableStatus.Pending,
@@ -347,11 +354,18 @@ namespace DBSyncTool.Services
                     }
                 }
 
-                // Calculate total estimated size
-                decimal totalEstimatedMB = _tables.Sum(t => t.EstimatedSizeMB);
+                // Calculate total estimated size (tables with an unknown size - SQL filters - are not in it)
+                decimal totalEstimatedMB;
+                int unknownSize;
+                lock (_tablesLock)
+                {
+                    totalEstimatedMB = _tables.Where(t => t.Status != TableStatus.Excluded).Sum(t => t.EstimatedSizeMB);
+                    unknownSize = _tables.Count(t => t.Status != TableStatus.Excluded && t.EstimatedSizeUnknown);
+                }
+                string unknownNote = unknownSize > 0 ? $" (+{unknownSize} SQL-filtered table(s) of unknown size)" : "";
 
-                _logger($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy");
-                OnStatusUpdated($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy");
+                _logger($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy{unknownNote}");
+                OnStatusUpdated($"Prepared {processed} tables, {skipped} skipped, {totalEstimatedMB:F2} MB to copy{unknownNote}");
                 OnTablesUpdated();
             }
             catch (OperationCanceledException)
@@ -472,7 +486,13 @@ namespace DBSyncTool.Services
                 int failed = 0;
 
                 // Pre-calculate total MB for progress estimation (avoid O(n²) LINQ inside loop)
-                decimal totalMB = pendingTables.Sum(t => t.EstimatedSizeMB);
+                // Each table's estimate is captured now: processing replaces EstimatedSizeMB with
+                // the size actually fetched (e.g. a SQL strategy estimated from the default record
+                // count), so summing the live value on completion could exceed totalMB and turn
+                // the remaining time negative.
+                // (TableInfo has no Equals override, so the key compares by reference)
+                var estimateAtStartMB = pendingTables.ToDictionary(t => t, t => t.EstimatedSizeMB);
+                decimal totalMB = estimateAtStartMB.Values.Sum();
                 long completedMB = 0;  // Use Interlocked for thread-safe updates
 
                 // Use explicit worker pattern with ConcurrentQueue for true N-way parallelism
@@ -492,7 +512,7 @@ namespace DBSyncTool.Services
                         if (table.Status == TableStatus.Inserted)
                         {
                             Interlocked.Increment(ref completed);
-                            Interlocked.Add(ref completedMB, (long)(table.EstimatedSizeMB * 100));
+                            Interlocked.Add(ref completedMB, (long)(estimateAtStartMB[table] * 100));
                         }
                         else
                         {
@@ -513,7 +533,7 @@ namespace DBSyncTool.Services
                         var elapsed = stopwatch.Elapsed;
                         var processedCount = completed + failed;
                         decimal mbProcessed = completedMB / 100m;
-                        decimal mbRemaining = totalMB - mbProcessed;
+                        decimal mbRemaining = Math.Max(0m, totalMB - mbProcessed);
 
                         // Calculate estimated time left based on transfer rate
                         string estimatedTimeStr = "";
@@ -746,12 +766,6 @@ namespace DBSyncTool.Services
                 _ => _config.DefaultRecordCount  // Fallback
             };
 
-            // Calculate estimated size in MB using minimum of RecordsToCopy and Tier2RowCount
-            long recordsForCalculation = Math.Min(recordsToCopy, table.Tier2RowCount);
-            decimal estimatedSizeMB = table.BytesPerRow > 0 && recordsForCalculation > 0
-                ? (decimal)table.BytesPerRow * recordsForCalculation / 1_000_000m
-                : 0;
-
             // Check if optimized mode can be used (from the saved values just loaded)
             bool hasSysRowVersion = table.CopyableFields
                 .Any(f => f.Equals("SYSROWVERSION", StringComparison.OrdinalIgnoreCase));
@@ -764,6 +778,11 @@ namespace DBSyncTool.Services
             // -notruncate exempts the table from the global "Force truncate mode"; an explicit
             // -truncate on the strategy line still forces TRUNCATE.
             bool useTruncate = strategy.UseTruncate || (_config.TruncateAllTables && !strategy.NoTruncate);
+
+            // Same estimate rule as Discover Tables (SQL filters: unknown or AxDB count when in sync);
+            // uses the AxDB row count captured during discovery - no database round-trip
+            decimal? sizeEstimate = SizeEstimate.EstimateMB(strategy.StrategyType, strategy.SqlTemplate,
+                recordsToCopy, table.Tier2RowCount, table.BytesPerRow, table.AxDbRowCount, useOptimizedMode);
 
             bool changed = table.StrategyType != strategy.StrategyType ||
                            table.RecIdCount != strategy.RecIdCount ||
@@ -781,7 +800,8 @@ namespace DBSyncTool.Services
             table.UseTruncate = useTruncate;
             table.NoTruncate = strategy.NoTruncate;
             table.RecordsToCopy = recordsToCopy;
-            table.EstimatedSizeMB = estimatedSizeMB;
+            table.EstimatedSizeMB = sizeEstimate ?? 0;
+            table.EstimatedSizeUnknown = sizeEstimate == null;   // after EstimatedSizeMB (its setter clears the flag)
             table.FetchSql = fetchSql;
             table.UseOptimizedMode = useOptimizedMode;
             table.StoredTier2Timestamp = tier2Ts;
@@ -1333,8 +1353,11 @@ namespace DBSyncTool.Services
                                 filteredData.ImportRow(row);
                             }
 
-                            // Step 2.4: Bulk insert
+                            // Step 2.4: Bulk insert (columnstore indexes disabled around it where the
+                            // SQL Server bug would hit - in this transaction, so a rollback re-enables them)
                             var insertStopwatch = Stopwatch.StartNew();
+                            var columnstore = await _axDbService.DisableColumnstoreInTransactionAsync(
+                                table.TableName, connection, transaction, cancellationToken);
                             using (var bulkCopy = new SqlBulkCopy(connection, SqlBulkCopyOptions.Default, transaction))
                             {
                                 bulkCopy.DestinationTableName = table.TableName;
@@ -1348,6 +1371,7 @@ namespace DBSyncTool.Services
 
                                 await bulkCopy.WriteToServerAsync(filteredData, cancellationToken);
                             }
+                            await _axDbService.RebuildColumnstoreInTransactionAsync(table.TableName, columnstore, connection, transaction);
 
                             table.InsertTimeSeconds = (decimal)insertStopwatch.Elapsed.TotalSeconds;
                             table.RecordsFetched = filteredData.Rows.Count;
@@ -1690,6 +1714,208 @@ namespace DBSyncTool.Services
         }
 
         /// <summary>
+        /// STREAM route (see StreamModeRules for eligibility): open the Tier2 source, then disable
+        /// triggers → TRUNCATE → SqlBulkCopy straight from the source → enable triggers →
+        /// sequence update (not for System tables). The enabled nonclustered indexes are disabled
+        /// for the load and rebuilt afterwards in every outcome (AxDbDataService.StreamInsertAsync).
+        /// The source is a Tier2ChunkedReader (RecId
+        /// keyset chunks of StreamChunkSql.ChunkSize rows, resumes after transient Tier2
+        /// connection errors without interrupting the AxDB bulk insert) whenever
+        /// StreamChunkSql.Build can chunk the table; otherwise one long reader with the normal
+        /// fetch SQL (no resume), with the reason logged. Rows are never
+        /// collected in a DataTable (CachedData stays null), so memory stays flat whatever the
+        /// table size. A StreamingDataReader in between tracks row count, MIN/MAX(RecId) and
+        /// MAX(SysRowVersion), which replace the values the in-memory routes compute from
+        /// CachedData: saved timestamps (Tier2 = MAX streamed SysRowVersion, AxDB = current
+        /// MAX) or, without SysRowVersion, MaxRecId - exactly as the standard route saves them.
+        /// No transaction (as the in-memory bulk insert): a failure leaves a partial table, and
+        /// the retry starts with the TRUNCATE again.
+        /// </summary>
+        private async Task ProcessTableStreamModeAsync(TableInfo table, string reason, CancellationToken cancellationToken)
+        {
+            bool isSystem = table.StrategyType == CopyStrategyType.System;
+            IDisposable? source = null;
+            Tier2ChunkedReader? chunked = null;
+            Tier2DataService.StreamSource? single = null;
+            StreamingDataReader? tracker = null;
+
+            try
+            {
+                // STAGE 1: OPEN THE TIER2 READER (nothing in AxDB is touched until it is open,
+                // so a broken query never leaves a truncated table behind)
+                ReleaseTableMemory(table);
+                table.Status = TableStatus.Fetching;
+                table.Error = string.Empty;
+                table.ComparisonUsed = false;
+                table.CompareTimeSeconds = 0;
+                OnTablesUpdated();
+
+                _logger($"[{table.TableName}] Route STREAM: {reason}");
+                var plan = StreamChunkSql.Build(table);
+                if (plan.Chunked)
+                {
+                    _logger($"[{table.TableName}] STREAM: TRUNCATE, then Tier2 RecId chunks of {StreamChunkSql.ChunkSize:N0} rows → SqlBulkCopy row by row " +
+                            $"(not loaded into memory; a lost Tier2 connection resumes after the last copied RecId, max {StreamChunkSql.MaxResumeRetries} times)");
+                }
+                else
+                {
+                    _logger($"[{table.TableName}] STREAM: TRUNCATE, then ONE Tier2 reader → SqlBulkCopy row by row (not chunked: {plan.FallbackReason}; " +
+                            "a lost Tier2 connection fails the table)");
+                }
+
+                var openStopwatch = Stopwatch.StartNew();
+                IDataReader sourceReader;
+                if (plan.Chunked)
+                {
+                    chunked = await _tier2Service.OpenChunkedStreamReaderAsync(table.TableName, plan, cancellationToken);
+                    source = chunked;
+                    sourceReader = chunked;
+                }
+                else
+                {
+                    single = await _tier2Service.OpenStreamReaderAsync(table.TableName, table.FetchSql, cancellationToken);
+                    source = single;
+                    sourceReader = single.Reader;
+                }
+                openStopwatch.Stop();
+                tracker = new StreamingDataReader(sourceReader, cancellationToken);
+                _logger($"[{table.TableName}] STREAM: Tier2 reader open in {openStopwatch.Elapsed.TotalSeconds:F2}s" +
+                        (single != null ? $" ({single.Behavior})" : ""));
+
+                // STAGE 2: TRUNCATE + STREAMED BULK INSERT (+ sequence)
+                table.Status = TableStatus.Inserting;
+                table.DisableIndexesThreshold = _config.DisableIndexesThreshold;
+                OnTablesUpdated();
+
+                var copyStopwatch = Stopwatch.StartNew();
+                var progressTracker = tracker;
+                var load = await _axDbService.StreamInsertAsync(
+                    table,
+                    tracker,
+                    updateSequence: !isSystem,
+                    rowsCopied =>
+                    {
+                        double seconds = copyStopwatch.Elapsed.TotalSeconds;
+                        double mb = progressTracker.ApproxBytes / 1_000_000d;
+                        table.RecordsFetched = (int)Math.Min(rowsCopied, int.MaxValue);
+                        _logger($"[{table.TableName}] STREAM: {rowsCopied:N0} rows copied, ~{mb:N0} MB in {seconds:F0}s " +
+                                $"({(seconds > 0 ? mb / seconds : 0):F1} MB/s)");
+                    },
+                    cancellationToken);
+                copyStopwatch.Stop();
+                if (single != null)
+                    single.Completed = true;
+
+                // Split the bulk copy time: time inside the Tier2 reader counts as Fetch
+                decimal readSeconds = (decimal)tracker.ReadTime.TotalSeconds;
+                table.FetchTimeSeconds = (decimal)openStopwatch.Elapsed.TotalSeconds + readSeconds;
+                table.InsertTimeSeconds = Math.Max(0m, table.InsertTimeSeconds - readSeconds);
+
+                long rows = tracker.RowCount;
+                table.RecordsFetched = (int)Math.Min(rows, int.MaxValue);
+                table.RecordsToCopy = rows;
+                table.MinRecId = tracker.MinRecId ?? 0;
+                if (!isSystem)
+                {
+                    long recordsForCalculation = Math.Min(rows, table.Tier2RowCount);
+                    table.EstimatedSizeMB = table.BytesPerRow > 0 && recordsForCalculation > 0
+                        ? (decimal)table.BytesPerRow * recordsForCalculation / 1_000_000m
+                        : 0;
+                }
+
+                // MB/s over the load itself; TRUNCATE and index disable/rebuild reported separately
+                double totalSeconds = Math.Max(0, copyStopwatch.Elapsed.TotalSeconds - (double)table.DeleteTimeSeconds - load.DisableSeconds - load.RebuildSeconds);
+                double totalMb = tracker.ApproxBytes / 1_000_000d;
+                _logger($"[{table.TableName}] STREAM: {rows:N0} rows, ~{totalMb:N0} MB loaded in {totalSeconds:F2}s " +
+                        $"({(totalSeconds > 0 ? totalMb / totalSeconds : 0):F1} MB/s, {(totalSeconds > 0 ? rows / totalSeconds : 0):N0} rows/s)" +
+                        (chunked != null ? $", {chunked.ChunksOpened:N0} Tier2 chunk queries, {chunked.Resumes} resume(s)" : ", single reader") +
+                        (load.Resumes > 0 ? $", {load.Resumes} AxDB resume(s) after a concurrent table change" : "") +
+                        $"; indexes: {load.IndexesDisabled + load.IndexesPreDisabled} disabled during the load, rebuilt in {load.RebuildSeconds:F2}s" +
+                        (load.IndexesKeptForForeignKeys > 0 ? $", {load.IndexesKeptForForeignKeys} kept enabled (FK)" : "") +
+                        (load.IndexesLeftDisabled > 0 ? $", {load.IndexesLeftDisabled} left disabled (D365)" : ""));
+
+                // STAGE 3: SAVED VALUES (same as the standard route; System tables have none)
+                if (!isSystem)
+                {
+                    bool hasSysRowVersion = table.CopyableFields.Any(f => f.Equals("SYSROWVERSION", StringComparison.OrdinalIgnoreCase));
+                    if (hasSysRowVersion)
+                    {
+                        try
+                        {
+                            byte[]? tier2MaxTs = tracker.MaxRowVersion;
+
+                            using var connection = new SqlConnection(_axDbService.GetConnectionString());
+                            await connection.OpenAsync(cancellationToken);
+                            byte[]? axdbMaxTs = await _axDbService.GetMaxTimestampAsync(table.TableName, connection, null, cancellationToken);
+
+                            if (tier2MaxTs != null && axdbMaxTs != null)
+                            {
+                                _timestampManager.SetTimestamps(table.TableName, tier2MaxTs, axdbMaxTs);
+                                _logger($"[{table.TableName}] Timestamps saved: Tier2={TimestampHelper.ToHexString(tier2MaxTs)}, AxDB={TimestampHelper.ToHexString(axdbMaxTs)}");
+                                _timestampManager.SaveToConfig(_config);
+                                OnTimestampsUpdated(); // Trigger auto-save to disk
+                            }
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            _logger($"[{table.TableName}] Warning: Could not save timestamps: {ex.Message}");
+                        }
+                    }
+                    else if (tracker.MaxRecId is long maxRecId && maxRecId > 0)
+                    {
+                        _maxRecIdManager.SetMaxRecId(table.TableName, maxRecId);
+                        _maxRecIdManager.SaveToConfig(_config);
+                        OnMaxRecIdsUpdated();
+                        _logger($"[{table.TableName}] MaxRecId saved for fallback mode optimization: {maxRecId}");
+                    }
+                }
+
+                table.Status = TableStatus.Inserted;
+                table.Error = string.Empty;
+
+                var totalTime = table.FetchTimeSeconds + table.DeleteTimeSeconds + table.InsertTimeSeconds;
+                _logger($"Completed {table.TableName} (STREAM): Total time {totalTime:F2}s (Fetch/Tier2 read: {table.FetchTimeSeconds:F2}s, " +
+                        $"Truncate: {table.DeleteTimeSeconds:F2}s, Insert: {table.InsertTimeSeconds:F2}s)");
+            }
+            catch (Exception ex) when (ex is OperationCanceledException || cancellationToken.IsCancellationRequested)
+            {
+                // SqlBulkCopy / SqlClient can surface a cancel as SqlException or InvalidOperationException
+                table.Status = TableStatus.FetchError;
+                table.Error = "Cancelled";
+                _logger($"Cancelled {table.TableName} (STREAM - the AxDB table may be partially filled; the retry truncates it first)");
+                if (ex is OperationCanceledException)
+                    throw;
+                throw new OperationCanceledException("Cancelled", ex, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                var sourceError = tracker?.SourceException;
+                if (ex is AxDbDataService.IndexRebuildException)
+                {
+                    // An index disabled for the load could not be rebuilt: the message names
+                    // the index and the SQL to fix it
+                    table.Status = TableStatus.InsertError;
+                    table.Error = ex.Message;
+                }
+                else
+                {
+                    table.Status = table.Status == TableStatus.Fetching || sourceError != null
+                        ? TableStatus.FetchError
+                        : TableStatus.InsertError;
+                    table.Error = (sourceError ?? ex).Message;
+                }
+                _logger($"ERROR processing {table.TableName} (STREAM, {table.Status}): {table.Error}" +
+                        (table.Status == TableStatus.InsertError || sourceError != null
+                            ? " - the AxDB table may be partially filled; the retry truncates it first"
+                            : ""));
+            }
+            finally
+            {
+                source?.Dispose();
+            }
+        }
+
+        /// <summary>
         /// Process a single table: fetch → insert → clear memory
         /// </summary>
         private async Task ProcessSingleTableAsync(TableInfo table, CancellationToken cancellationToken)
@@ -1699,35 +1925,79 @@ namespace DBSyncTool.Services
 
             try
             {
-                // System tables: always full TRUNCATE + insert, no SQLDICTIONARY/RecId/sequence logic
-                if (table.StrategyType == CopyStrategyType.System)
+                // A bulk insert broken by a concurrent schema/statistics change of the target
+                // table is retried for this table only (BulkInsertSchemaChangeRetry), so the
+                // auto-stop does not cancel every other running table.
+                for (int retriesDone = 0; ; retriesDone++)
                 {
-                    await ProcessTableSystemModeAsync(table, cancellationToken);
-                    return;
-                }
+                    await RouteSingleTableAsync(table, cancellationToken);
 
-                // Force truncate mode skips optimization - just truncate and insert
-                if (table.UseTruncate)
-                {
-                    await ProcessTableStandardModeAsync(table, cancellationToken);
-                    return;
-                }
+                    bool failed = table.Status is TableStatus.InsertError or TableStatus.FetchError;
+                    if (!BulkInsertSchemaChangeRetry.ShouldRetry(failed, table.Error, retriesDone, cancellationToken.IsCancellationRequested))
+                        break;
 
-                // Route to optimized mode if available
-                if (table.UseOptimizedMode)
-                {
-                    await ProcessTableOptimizedAsync(table, cancellationToken);
-                    return;
-                }
+                    int retry = retriesDone + 1;
+                    int delay = BulkInsertSchemaChangeRetry.DelayFor(retry);
+                    _logger($"[{table.TableName}] Bulk insert broken by a concurrent change of the AxDB table ({table.Error}) - " +
+                            $"retrying this table {retry}/{BulkInsertSchemaChangeRetry.MaxRetries} in {delay}s; other tables keep running");
+                    await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
 
-                // Standard mode
-                await ProcessTableStandardModeAsync(table, cancellationToken);
+                    table.Status = TableStatus.Pending;
+                    table.Error = string.Empty;
+                    ReleaseTableMemory(table);
+                }
             }
             finally
             {
                 totalStopwatch.Stop();
                 table.TotalTimeSeconds = (decimal)totalStopwatch.Elapsed.TotalSeconds;
             }
+        }
+
+        /// <summary>
+        /// Picks the route for one table and runs it once (System → STREAM → UseTruncate →
+        /// optimized → standard). Each route sets the table status and error itself.
+        /// </summary>
+        private async Task RouteSingleTableAsync(TableInfo table, CancellationToken cancellationToken)
+        {
+            // STREAM: large tables whose AxDB content ends up exactly the fetched set anyway
+            // (System, TRUNCATE, whole-table RecId copy without saved timestamps) are piped
+            // from the Tier2 reader into SqlBulkCopy instead of being loaded into memory.
+            // StreamModeRules never selects optimized-mode tables.
+            bool stream = StreamModeRules.ShouldStream(table, out string streamReason);
+
+            // System tables: always full TRUNCATE + insert, no SQLDICTIONARY/RecId/sequence logic
+            if (table.StrategyType == CopyStrategyType.System)
+            {
+                if (stream)
+                    await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
+                else
+                    await ProcessTableSystemModeAsync(table, cancellationToken);
+                return;
+            }
+
+            if (stream)
+            {
+                await ProcessTableStreamModeAsync(table, streamReason, cancellationToken);
+                return;
+            }
+
+            // Force truncate mode skips optimization - just truncate and insert
+            if (table.UseTruncate)
+            {
+                await ProcessTableStandardModeAsync(table, cancellationToken);
+                return;
+            }
+
+            // Route to optimized mode if available
+            if (table.UseOptimizedMode)
+            {
+                await ProcessTableOptimizedAsync(table, cancellationToken);
+                return;
+            }
+
+            // Standard mode
+            await ProcessTableStandardModeAsync(table, cancellationToken);
         }
 
         /// <summary>
@@ -2059,6 +2329,7 @@ namespace DBSyncTool.Services
 
         private string FormatTime(int totalSeconds)
         {
+            totalSeconds = Math.Max(0, totalSeconds);  // never show "-3:-14"
             int minutes = totalSeconds / 60;
             int seconds = totalSeconds % 60;
             return $"{minutes}:{seconds:D2}";
