@@ -64,6 +64,7 @@ own `Config` folder.
 ## What is covered
 
 - first copy, unchanged second run, incremental run with changes on both sides, threshold switch to TRUNCATE
+- incremental run with rows missing in the target that have no SysRowVersion value in the source
 - `-truncate`, Force truncate mode, `-notruncate`, partial copy (newest N), SQL strategies with and without `@sysRowVersionFilter`
 - System tables, including a missing table and differing columns
 - full reload of the columnstore / change-tracked / foreign-key / trigger tables, sequence update

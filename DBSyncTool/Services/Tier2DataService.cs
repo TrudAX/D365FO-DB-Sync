@@ -331,6 +331,35 @@ namespace DBSyncTool.Services
         }
 
         /// <summary>
+        /// The full rows of the given RecIds, read in batches of <see cref="RecIdFetch.BatchSize"/>
+        /// on one connection. A RecId that no longer exists in Tier2 simply returns no row.
+        /// </summary>
+        public async Task<DataTable> FetchRowsByRecIdAsync(TableInfo table, IReadOnlyCollection<long> recIds, CancellationToken cancellationToken)
+        {
+            var dataTable = new DataTable();
+            if (recIds.Count == 0)
+                return dataTable;
+
+            _logger($"[Tier2 SQL] Fetching {recIds.Count:N0} rows of {table.TableName} by RecId in batches of {RecIdFetch.BatchSize:N0}: " +
+                    RecIdFetch.BuildSql(table, new long[0]).Replace("IN ()", "IN (<RecIds>)"));
+
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+
+            foreach (long[] batch in recIds.Chunk(RecIdFetch.BatchSize))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                using var command = new SqlCommand(RecIdFetch.BuildSql(table, batch), connection);
+                command.CommandTimeout = _connectionSettings.CommandTimeout;
+                using var adapter = new SqlDataAdapter(command);
+                FillCancellable(adapter, command, dataTable, cancellationToken);   // appends: same columns every time
+            }
+
+            return dataTable;
+        }
+
+        /// <summary>
         /// An open Tier2 reader for the STREAM route. Disposing it closes reader, command and
         /// connection and drops the cancellation registration.
         /// </summary>

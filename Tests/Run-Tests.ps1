@@ -163,6 +163,41 @@ DELETE FROM ZZCOLSTORE WHERE RECID % 2000 = 4;
     Assert-Equal 'OptimizedIncremental' (Get-TableResult $r ZZCOLSTORE).mode 'route of the columnstore table'
 }
 
+Test 'incremental: missing rows that have no SysRowVersion value in the source' {
+    # In D365 SYSROWVERSION is a NULLABLE rowversion column, and on a Tier2 (Azure SQL) the rows
+    # that were not written since the column was added to their table have no value. A local SQL
+    # Server fills existing rows when such a column is added, so the state is built with a plain
+    # binary column instead - the tool only reads it. One row in ten carries a value, as if it
+    # had been written since (values well below the database's own rowversion counter).
+    Use-Fresh; Set-TestConfig
+    $script:SourceDirty = $true
+    Invoke-SourceSql 'ALTER TABLE ZZSMALL DROP COLUMN SYSROWVERSION; ALTER TABLE ZZSMALL ADD SYSROWVERSION varbinary(8) NULL;'
+    Invoke-SourceSql 'UPDATE ZZSMALL SET SYSROWVERSION = CAST(CAST(100 + RECID % 1000 AS bigint) AS binary(8)) WHERE RECID % 10 = 0'
+    Assert-Equal 450 (Invoke-SourceSql 'SELECT COUNT(*) FROM ZZSMALL WHERE SYSROWVERSION IS NULL' -Scalar) 'source rows without a SysRowVersion value'
+    $r = Invoke-Tool @('run', '--tables', 'ZZSMALL') 'nullrv_first'
+    Assert-RunOk $r -Tables ZZSMALL
+    Assert-That ((Get-SavedValue ZZSMALL tier2Timestamps) -match '^0x[0-9A-F]{16}$') 'Tier2 timestamp saved (the table goes incremental next time)'
+
+    # Rows go missing in the target: 50 that have a value in the source, 100 that have none
+    Invoke-TargetSql 'DELETE FROM ZZSMALL WHERE RECID % 10 IN (0, 3, 4)'
+    $r = Invoke-Tool @('run', '--tables', 'ZZSMALL') 'nullrv_missing'
+    Assert-RunOk $r -Tables ZZSMALL
+    Assert-Equal 'OptimizedIncremental' (Get-TableResult $r ZZSMALL).mode 'route'
+    Assert-Equal 150 (Get-TableResult $r ZZSMALL).recordsFetched 'rows inserted: 50 by the timestamp query + 100 by RecId'
+    Assert-LogContains $r '\[ZZSMALL\] 100 missing rows not returned by the timestamp query .*: 100 fetched by RecId' 'the rows without a value are read by RecId'
+
+    # Only rows without a value missing: no timestamp query at all (it could only return rows the target already has)
+    Invoke-TargetSql 'DELETE FROM ZZSMALL WHERE RECID % 10 = 7'
+    $r = Invoke-Tool @('run', '--tables', 'ZZSMALL') 'nullrv_only'
+    Assert-RunOk $r -Tables ZZSMALL
+    Assert-LogContains $r '\[ZZSMALL\] None of the missing rows has a SysRowVersion value' 'timestamp query skipped'
+    Assert-Equal 50 (Get-TableResult $r ZZSMALL).recordsFetched 'rows inserted by RecId'
+
+    $r = Invoke-Tool @('run', '--tables', 'ZZSMALL') 'nullrv_done'
+    Assert-RunOk $r -Tables ZZSMALL
+    Assert-LogContains $r '\[ZZSMALL\] Already in perfect sync' 'nothing is reported missing any more'
+}
+
 Test 'table without SysRowVersion: first copy is streamed, later runs write only the changes' {
     Use-Fresh; Make-TargetDiffer; Set-TestConfig
     $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'norowver_first'

@@ -682,8 +682,16 @@ WHERE RecId IN (SELECT RecId FROM ControlData WHERE SysRowVersion > @StoredAxDBT
 2. Calculate fetch threshold: `MIN(MIN(SysRowVersion of missing RecIds), StoredTier2Timestamp)`
 3. Fetch from Tier2: `WHERE SysRowVersion >= @Threshold AND RecId >= @MinRecId`
 4. Filter client-side: Remove RecIds that already exist in AxDB
-5. Bulk insert remaining records
-6. Save new timestamps (Tier2 and AxDB max values)
+5. Fetch what is still missing by RecId (`WHERE RecId IN (…)`, `RecIdFetch.BatchSize` = 2,000 per query) — see below
+6. Bulk insert remaining records
+7. Save new timestamps (Tier2 and AxDB max values)
+
+**Rows without a SysRowVersion value (step 5).** `SYSROWVERSION` is a *nullable* rowversion column. A row that has not been written since the column was added to its table has no value (`NULL`); any later write gives it one. Seen on a real Tier2: 578,926 of the newest 1,000,000 `CUSTAGINGLINE` rows, and every row of static tables such as `HCMPOSITIONDEFAULTDIMENSION`.
+- Such a row never matches `SysRowVersion >= @Threshold`. When it was missing in AxDB, the incremental route reported it as missing on every run and never copied it (19,344 rows of that table, run after run). Step 5 reads these rows by RecId (`Tier2DataService.FetchRowsByRecIdAsync`, called from `FetchStillMissingByRecIdAsync`).
+- When *none* of the missing rows has a value, the timestamp query (step 3) is skipped: with a zero threshold it would return the whole copied range only to have every row dropped in step 4.
+- Only where the strategy's rows are the table's own rows (`RecIdFetch.RowsAreTableRows`: RecId strategy, or a SQL strategy of the form `SELECT [TOP (n)] * FROM <table> …`). For any other SQL strategy the rows stay missing and the log says so.
+- A table in which **no** fetched row has a value never gets saved timestamps (there is no highest SysRowVersion to save) and no MaxRecId either (that is only saved for tables without the column). It takes the standard route on every run, and where the comparison is RECVERSION-only its `RECVERSION = 1` rows are rewritten every time. Known, harmless, not changed.
+- Test: "incremental: missing rows that have no SysRowVersion value in the source".
 
 **Why this works:**
 - Deleted records in steps 1-2 will be re-inserted in step 3 (they're in ControlData but not in AxDB after delete)

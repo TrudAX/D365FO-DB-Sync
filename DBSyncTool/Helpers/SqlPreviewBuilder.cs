@@ -604,6 +604,20 @@ namespace DBSyncTool.Helpers
             sql.AppendLine($"-- @Threshold = MIN(smallest SysRowVersion of the missing RecIds, {tier2TsHex})");
             sql.AppendLine("-- @MinRecId  = MIN(RecId) over ALL control rows");
             sql.AppendLine("-- Rows whose RecId still exists in AxDB are dropped client-side");
+            sql.AppendLine("-- Not executed when no missing row has a SysRowVersion value (it could only return rows AxDB has)");
+            sql.AppendLine();
+            sql.AppendLine("-- B4b: missing rows the query above did not return - rows without a SysRowVersion value");
+            sql.AppendLine("--      (nullable rowversion: not written since the column was added) never match its filter");
+            if (RecIdFetch.RowsAreTableRows(table))
+            {
+                sql.AppendLine($"--      Read by RecId, {RecIdFetch.BatchSize:N0} per query:");
+                sql.AppendLine(RecIdFetch.BuildSql(table, Array.Empty<long>()).Replace("IN ()", "IN (<still missing RecIds>)"));
+            }
+            else
+            {
+                sql.AppendLine("--      Not possible for this SQL strategy (not a plain SELECT * FROM the table): they stay");
+                sql.AppendLine("--      missing and the log says so. -truncate reloads the table.");
+            }
             sql.AppendLine();
             sql.AppendLine("-- B5: SqlBulkCopy the remaining rows, then");
             sql.AppendLine($"ALTER TABLE [{table.TableName}] ENABLE TRIGGER ALL");

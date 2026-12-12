@@ -1500,42 +1500,69 @@ namespace DBSyncTool.Services
                     thresholdStopwatch.Stop();
                     table.CompareTimeSeconds += (decimal)thresholdStopwatch.Elapsed.TotalSeconds;
 
-                    // Step 2.2: Fetch data from Tier2 using timestamp threshold (includes more records than needed)
                     _logger($"[{table.TableName}] Fetching missing records (expected {missingRecIds.Count})");
-                    var fetchStopwatch = Stopwatch.StartNew();
 
-                    // Pass SQL template for SQL strategy (will use @sysRowVersionFilter placeholder if present)
-                    string? sqlTemplate = table.StrategyType == CopyStrategyType.Sql
-                        ? table.SqlTemplate
+                    // SysRowVersion is a nullable rowversion column: a row that was not written since
+                    // the column was added to its table has no value. Such a row never matches
+                    // "SysRowVersion >= @Threshold", so when it was missing in AxDB it was reported
+                    // as missing on every run and never copied. What the timestamp query does not
+                    // return is therefore read by RecId (step 2.3b) - where the strategy's rows are
+                    // the table's own rows (RecIdFetch.RowsAreTableRows).
+                    bool canFetchByRecId = RecIdFetch.RowsAreTableRows(table);
+
+                    // Step 2.2: Fetch data from Tier2 using timestamp threshold (includes more records than needed).
+                    // Not when no missing row has a SysRowVersion value: the query could then only
+                    // return rows AxDB already has (with a zero threshold: the whole copied range).
+                    using DataTable? tier2Data = missingTimestamps.Count > 0 || !canFetchByRecId
+                        ? await FetchByTimestampAsync(table, fetchThreshold, minRecId, cancellationToken)
                         : null;
 
-                    using DataTable tier2Data = await _tier2Service.FetchDataByTimestampAsync(
-                        table.TableName,
-                        table.CopyableFields,
-                        table.RecIdCount ?? _config.DefaultRecordCount,
-                        fetchThreshold,
-                        minRecId,
-                        sqlTemplate,
-                        cancellationToken);
-                    fetchStopwatch.Stop();
-
-                    table.FetchTimeSeconds += (decimal)fetchStopwatch.Elapsed.TotalSeconds;  // Add to control fetch time
-                    _logger($"[{table.TableName}] Fetched {tier2Data.Rows.Count} records from Tier2 (Total fetch: {table.FetchTimeSeconds:F2}s)");
-
                     // Step 2.3: Filter out records that already exist in AxDB
-                    var rowsToInsert = tier2Data.AsEnumerable()
-                        .Where(r => !existingRecIds.Contains(r.Field<long>("RecId")))
-                        .ToList();
-
-                    _logger($"[{table.TableName}] After filtering: {rowsToInsert.Count} records to insert");
-
-                    if (rowsToInsert.Count > 0)
+                    var rowsToInsert = new List<DataRow>();
+                    if (tier2Data != null)
                     {
-                        using (DataTable filteredData = tier2Data.Clone())
+                        rowsToInsert = tier2Data.AsEnumerable()
+                            .Where(r => !existingRecIds.Contains(r.Field<long>("RecId")))
+                            .ToList();
+                        _logger($"[{table.TableName}] After filtering: {rowsToInsert.Count} records to insert");
+                    }
+                    else
+                    {
+                        _logger($"[{table.TableName}] None of the missing rows has a SysRowVersion value in Tier2 - no timestamp query");
+                    }
+
+                    // Step 2.3b: what is still missing - rows without a SysRowVersion value, and rows
+                    // deleted in Tier2 since the control query (those simply return nothing)
+                    var fetchedRecIds = rowsToInsert.Select(r => r.Field<long>("RecId")).ToHashSet();
+                    var stillMissing = missingRecIds.Where(id => !fetchedRecIds.Contains(id)).ToList();
+
+                    using DataTable? rowsByRecId = stillMissing.Count > 0 && canFetchByRecId
+                        ? await FetchStillMissingByRecIdAsync(table, stillMissing, cancellationToken)
+                        : null;
+
+                    if (stillMissing.Count > 0 && !canFetchByRecId)
+                    {
+                        _logger($"[{table.TableName}] {stillMissing.Count:N0} missing rows were not returned by the timestamp query and stay missing " +
+                                "(no SysRowVersion value in Tier2; this SQL strategy cannot be read by RecId - use -truncate to reload the table)");
+                    }
+
+                    DataTable? schemaSource = tier2Data ?? rowsByRecId;
+                    int extraRows = rowsByRecId?.Rows.Count ?? 0;
+
+                    if (schemaSource != null && (rowsToInsert.Count > 0 || extraRows > 0))
+                    {
+                        using (DataTable filteredData = schemaSource.Clone())
                         {
                             foreach (var row in rowsToInsert)
                             {
                                 filteredData.ImportRow(row);
+                            }
+                            if (rowsByRecId != null)
+                            {
+                                foreach (DataRow row in rowsByRecId.Rows)
+                                {
+                                    filteredData.ImportRow(row);   // columns are matched by name
+                                }
                             }
 
                             // Step 2.4: Bulk insert (columnstore indexes disabled around it where the
@@ -1612,6 +1639,50 @@ namespace DBSyncTool.Services
                 catch { }
                 throw;
             }
+        }
+
+        /// <summary>
+        /// INCREMENTAL mode, step 2.2: the rows with SysRowVersion >= threshold in the copied RecId
+        /// range (more than the missing ones - the caller drops what AxDB already has).
+        /// </summary>
+        private async Task<DataTable> FetchByTimestampAsync(TableInfo table, byte[] fetchThreshold, long minRecId, CancellationToken cancellationToken)
+        {
+            var fetchStopwatch = Stopwatch.StartNew();
+
+            // Pass SQL template for SQL strategy (will use @sysRowVersionFilter placeholder if present)
+            string? sqlTemplate = table.StrategyType == CopyStrategyType.Sql
+                ? table.SqlTemplate
+                : null;
+
+            DataTable tier2Data = await _tier2Service.FetchDataByTimestampAsync(
+                table.TableName,
+                table.CopyableFields,
+                table.RecIdCount ?? _config.DefaultRecordCount,
+                fetchThreshold,
+                minRecId,
+                sqlTemplate,
+                cancellationToken);
+
+            table.FetchTimeSeconds += (decimal)fetchStopwatch.Elapsed.TotalSeconds;  // Add to control fetch time
+            _logger($"[{table.TableName}] Fetched {tier2Data.Rows.Count} records from Tier2 (Total fetch: {table.FetchTimeSeconds:F2}s)");
+            return tier2Data;
+        }
+
+        /// <summary>
+        /// INCREMENTAL mode, step 2.3b: the missing rows the timestamp query did not return, read
+        /// by RecId. A row without a SysRowVersion value (the column is a nullable rowversion:
+        /// rows not written since it was added to the table carry none) never matches
+        /// "SysRowVersion >= @Threshold"; before this step such a row was reported as missing on
+        /// every run and never copied.
+        /// </summary>
+        private async Task<DataTable> FetchStillMissingByRecIdAsync(TableInfo table, List<long> stillMissing, CancellationToken cancellationToken)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            DataTable rows = await _tier2Service.FetchRowsByRecIdAsync(table, stillMissing, cancellationToken);
+            table.FetchTimeSeconds += (decimal)stopwatch.Elapsed.TotalSeconds;
+            _logger($"[{table.TableName}] {stillMissing.Count:N0} missing rows not returned by the timestamp query " +
+                    $"(no SysRowVersion value in Tier2, or deleted there meanwhile): {rows.Rows.Count:N0} fetched by RecId");
+            return rows;
         }
 
         private async Task ExecuteNonQueryAsync(string sql, SqlConnection connection, SqlTransaction? transaction)

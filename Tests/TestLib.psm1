@@ -167,7 +167,7 @@ function Compare-TestTable {
     # -SourceFilter restricts the source side (the set a partial or filtered copy must hold).
     param([Parameter(Mandatory)][string]$Table, [string]$SourceFilter = '', [string]$TargetFilter = '')
     $ctx = $script:Ctx
-    $cols = (Invoke-TestSql -Database $ctx.Source -Query "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('$Table') AND system_type_id <> 189 ORDER BY column_id" | ForEach-Object { "[$($_.name)]" }) -join ', '
+    $cols = (Invoke-TestSql -Database $ctx.Source -Query "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('$Table') AND system_type_id <> 189 AND name <> 'SYSROWVERSION' ORDER BY column_id" | ForEach-Object { "[$($_.name)]" }) -join ', '
     $src = "SELECT $cols FROM [$($ctx.Source)].dbo.[$Table]" + $(if ($SourceFilter) { " WHERE $SourceFilter" })
     $dst = "SELECT $cols FROM [$($ctx.Target)].dbo.[$Table]" + $(if ($TargetFilter) { " WHERE $TargetFilter" })
     $r = (Invoke-TestSql -Query "SELECT (SELECT COUNT(*) FROM ($src) s) AS src_rows, (SELECT COUNT(*) FROM ($dst) d) AS dst_rows, (SELECT COUNT(*) FROM ($src EXCEPT $dst) a) AS only_src, (SELECT COUNT(*) FROM ($dst EXCEPT $src) b) AS only_dst")[0]
