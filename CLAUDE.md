@@ -21,6 +21,12 @@ dotnet build DBSyncTool/DBSyncTool.sln
 
 # Run the application
 dotnet run --project DBSyncTool/DBSyncTool.csproj
+
+# Run a configuration without the window (see "Command-Line Mode")
+dotnet DBSyncTool/bin/Debug/net9.0-windows/DBSyncTool.dll run --config MyConfig
+
+# Automated tests of the copy logic against two local test databases (see "Automated Tests")
+pwsh Tests/Run-Tests.ps1
 ```
 
 Version format: `1.0.YYYY.DayOfYear` (auto-increments with each build using MSBuild properties)
@@ -283,7 +289,8 @@ The in-memory routes load the whole fetch into a DataTable (`TableInfo.CachedDat
 - **System** table → yes (TRUNCATE + whole table)
 - `UseTruncate` (`-truncate` or **Force truncate mode**) → yes, any strategy (TRUNCATE + full fetch); also when saved timestamps exist, since UseTruncate skips the optimized mode
 - optimized mode (both saved timestamps present) → never (INCREMENTAL only loads RecId + SysRowVersion control data)
-- **RecId strategy copying the whole table** (`RecordsToCopy >= Tier2RowCount`) without saved timestamps → yes: the standard route ends with AxDB = fetched set (TRUNCATE, or delta incl. `DELETE … RecId < MinRecId`). A saved MaxRecId does not matter (it only marks rows unchanged in the delta comparison)
+- **First copy of a whole table** — RecId strategy, `RecordsToCopy >= Tier2RowCount`, no saved timestamps **and no saved MaxRecId** → yes: the table is filled from scratch anyway
+- the same table **once it has a saved MaxRecId** (a table without SysRowVersion that was copied before) → never. The standard route fetches it, compares it with AxDB and writes only the changed rows; streaming it would TRUNCATE, reload and re-index the whole table on every run. Measured on a daily run of 2,007 tables: 56 such tables took 13 min of table time on the standard route and 61 min streamed, with the same end state. Do not widen this rule without that measurement in mind
 - everything else (newest-N RecId copies of a larger table, SQL strategies without `-truncate`) → never
 - and in every "yes" case only when the expected data is large: **`MinRowsToStream` = 50,000 rows or `MinSizeMBToStream` = 100 MB** (originally 1,000,000 / 500 MB for memory; lowered because the in-memory route then bulk-inserted with all nonclustered indexes enabled: on a saturated Standard SSD a 500,000-row Force-truncate table took 15–60 min in memory vs 3–8 min streamed incl. index rebuild. The in-memory route now disables them too for emptied tables of at least `DisableIndexesThreshold` rows — see [Index Handling on TRUNCATE-Mode Loads](#index-handling-on-truncate-mode-loads) — so for such loads the difference between the routes is now mainly memory, not index maintenance). Expected rows = `MIN(RecordsToCopy, Tier2RowCount)` for RecId, `Tier2RowCount` for SQL/System (a custom query can return the whole table); expected MB = `BytesPerRow` × expected rows / 1e6 (same measure as **Est Size(MB)**: reserved pages incl. indexes). Smaller tables keep the in-memory route.
 
@@ -293,7 +300,7 @@ The in-memory routes load the whole fetch into a DataTable (`TableInfo.CachedDat
 1. Open the Tier2 source — normally **chunked** (see below), otherwise one long reader with the normal `FetchSql`. `CommandBehavior.SequentialAccess`, Tier2 `CommandTimeout` per query (per network read, like `DataAdapter.Fill`), cancellation token → `SqlCommand.Cancel`. The first query runs **before** AxDB is touched, so a broken query never leaves a truncated table.
 2. `Helpers/StreamingDataReader` wraps the source: each row is read once with `GetValues` into a reused buffer (so SequentialAccess works although SqlBulkCopy reads in destination column order) and tracks row count, MIN/MAX(RecId), MAX(SysRowVersion) (`TimestampHelper.CompareTimestamp`), approximate bytes and the time spent in Tier2 reads; a Tier2 read error is remembered so the status becomes `FetchError` instead of `InsertError`.
 3. AxDB: disable triggers → `TruncateWithFallbackAsync` (DELETE if FK/view-referenced) → **disable the nonclustered indexes** (see below) → `SqlBulkCopy` (TableLock, BatchSize 10,000, column mappings by name, BulkCopyTimeout 0, EnableStreaming, NotifyAfter 1,000,000 → progress log line) → **rebuild them** → enable triggers → `UpdateSequenceAsync` (not for System tables). Index rebuild and trigger re-enable run in every outcome (see below). **No transaction**, like the in-memory bulk insert: every 10,000-row batch commits, so a failure/cancel leaves a partially filled table; the table is `FetchError`/`InsertError`/"Cancelled" and the retry (Process Tables re-queue, Auto retry, Retry Failed, Process Selected) simply runs STREAM again, starting with the TRUNCATE.
-4. Saved values exactly like the standard route: SysRowVersion column → Tier2 timestamp = MAX streamed SysRowVersion, AxDB timestamp = AxDB `MAX(SysRowVersion)` (`TimestampsUpdated` → auto-save); no SysRowVersion → MaxRecId = MAX streamed RecId (`MaxRecIdsUpdated`). System tables save nothing. With timestamps saved, the next run is optimized (INCREMENTAL) and no longer streams unless `-truncate` / Force truncate mode is set.
+4. Saved values exactly like the standard route: SysRowVersion column → Tier2 timestamp = MAX streamed SysRowVersion, capped at Tier2's committed rowversion read before the first chunk (see [Saved Tier2 Timestamp Cap](#saved-tier2-timestamp-cap) — without the cap a row changed in Tier2 after its chunk was read is skipped by every later run), AxDB timestamp = AxDB `MAX(SysRowVersion)` (`TimestampsUpdated` → auto-save); no SysRowVersion → MaxRecId = MAX streamed RecId (`MaxRecIdsUpdated`). System tables save nothing. With timestamps saved, the next run is optimized (INCREMENTAL) and no longer streams unless `-truncate` / Force truncate mode is set.
 5. `RecordsFetched` / `RecordsToCopy` = streamed rows, `MinRecId`, `EstimatedSizeMB` recomputed (as standard); timing: Fetch = reader open + time inside Tier2 reads, Delete = TRUNCATE, Insert = bulk copy minus Tier2 read time + sequence. `CachedData` stays null.
 - Log: `Route STREAM: <reason>`, reader open time, a progress line every 1,000,000 rows (rows, ~MB, MB/s) and a final line (rows, MB, MB/s, rows/s).
 - A Tier2 reader that is abandoned mid-stream (AxDB error, cancel) is cancelled before it is closed, so closing does not drain the remaining rows.
@@ -360,6 +367,7 @@ Connection tab under **Execution Settings** as *Disable indexes over N records*.
   SQL Server refuses to disable it, because change tracking needs the PK constraint.
 - Only plain `NONCLUSTERED` indexes are considered, so columnstore/XML/spatial are left alone.
 - The rebuild runs **before** `UpdateSequenceAsync`, which reads `MAX(RecId)` and wants its index back.
+- A DISABLE that fails after some indexes of the table are already off (lock timeout, an index SQL Server refuses to disable, Stop) rebuilds those before the error is reported (`DisableIndexesAsync`). The caller never receives the list in that case, so otherwise the table would keep disabled indexes and its breadcrumb would block every later run until **Rebuild Indexes** is used.
 - Every exit path rebuilds, including errors and cancellation (`TryRebuildAfterFailureAsync`, which
   never masks the original exception). Each index is attempted even if an earlier one fails, so one
   duplicate-key failure does not leave the rest disabled.
@@ -475,6 +483,7 @@ D365FO has metadata/security tables that are NOT registered in SQLDICTIONARY and
 
 On SQL Server 2019 (seen on 15.0.4500.2, RTM-CU32-GDR) **any SqlBulkCopy** (with or without TableLock, even 100 rows) into a table that has an enabled **nonclustered columnstore index** (type 6) **and** an enabled nonclustered rowstore index containing a **rowversion** column (`SYSROWVERSION`, `system_type_id` 189 — D365 creates these itself, named `dbo<TABLE><GUID>`) fails with assertion 3624 / error 17066 (`xmerror.cpp`, stack dump) and the session is killed. `INSERT … SELECT` is not affected. Affected D365 tables include GENERALJOURNALACCOUNTENTRY, GENERALJOURNALENTRY, CUSTINVOICEJOUR/TRANS, BUDGETTRANSACTIONHEADER/LINE, RETAILCUSTINVOICEJOURTABLE and the RETAILTRANSACTION* tables.
 
+- **Only on servers that can have the bug** (`AxDbDataService.IsColumnstoreGuardNeededAsync`, asked once per service instance and only when a table has the index combination): the guard disables columnstore indexes on SQL Server 2019 and older, on Azure SQL (engine edition 5 / 6 / 8 — its version number is not comparable and the bug was not ruled out there) and when the server cannot be identified. **SQL Server 2022 and later does not have the bug** — verified on 16.0.4255 with both indexes enabled: a 150,000-row TRUNCATE-mode load and an INCREMENTAL insert succeed — so there the columnstore index stays enabled. Disabling it means a full rebuild of that index around every insert: on a daily run it added 5–52 s to each of five 1M-row tables for about 250 inserted rows each. Leftovers and stale markers are still handled on every server.
 - `StreamIndexSql.ListColumnstoreSql` lists the type-6 indexes with disabled flag, marker and `rowversion_index_enabled`. `AxDbDataService.DisableColumnstoreForBulkLoadAsync` runs right before **every** SqlBulkCopy into an AxDB table: enabled + `rowversion_index_enabled` → marker (`DBSyncTool_DisabledForLoad`, the same extended property as the STREAM indexes) + `ALTER INDEX … DISABLE`; disabled with marker → leftover, rebuilt too; disabled without marker → D365's own, untouched; stale marker on an enabled index → dropped. Rebuilding a columnstore index of 500,000 rows takes 2–10 s.
 - **In-memory route** (`InsertDataAsync`, standard / delta / optimized TRUNCATE branch) and **System route** (`InsertSystemTableDataAsync`): rebuilt with `RebuildIndexesAsync` after the bulk copy; after a failure/cancel `RebuildColumnstoreAfterFailureAsync` rebuilds on a fresh connection (the bug kills the session) and the triggers are re-enabled on a fresh connection when the old one is closed (`EnableTriggersAfterFailureAsync`). A failed rebuild after a successful load → `IndexRebuildException`.
 - **STREAM route**: called after `DisableNonclusteredIndexesAsync`, so normally a no-op (the SYSROWVERSION indexes are already disabled); it picks up columnstore leftovers of an interrupted in-memory load, rebuilt with the other indexes.
@@ -507,6 +516,30 @@ Unified sandbox / developer environments (UDE) managed in the Power Platform adm
 - A new JIT credential **invalidates the user's previous one** for that environment (Visual Studio / SSMS sessions using it stop working).
 - The controls are created in code (`InitializeJitAccessControls`, called right after `InitializeComponent`), not in `MainForm.Designer.cs`, so the feature lives in its own files; their designer-style coordinates are scaled by `CurrentAutoScaleDimensions / (7, 15)` (the designer's `AutoScaleDimensions`), because the designer controls were already auto-scaled when they are added.
 - The action is undocumented (same one the community module d365bap.tools uses in `Get-UdeDbJit`) and may change; LCS-managed environments don't have it (request credentials in LCS as before).
+
+### Command-Line Mode
+
+`Program.Main` hands any argument to `Cli/CliRunner.Run`, which runs one command without a window or prompts and returns an exit code; without arguments the window opens. This is how scripts, scheduled tasks and AI agents run a configuration. User-facing description: README "Running without the window"; `Cli/CliHelp.cs` is the same text for `help`.
+
+- **Files**: `Cli/CliOptions.cs` (pure argument parsing + `ExitCodes`), `Cli/CliRunner.cs` (`CliRunner` dispatch, `CliSession` = one run), `Cli/CliLog.cs` (run.log + console + in-memory lines; `ConsoleAttach` for the windowed exe), `Cli/UiSnapshot.cs`, `Cli/CliHelp.cs`.
+- **`dotnet DBSyncTool.dll <command>`** is the console form (waits, prints, exit code). `DBSyncTool.exe <command>` works too but is a GUI-subsystem program: `ConsoleAttach` attaches to the parent console, and callers must `Start-Process -Wait` or pipe. The project stays `WinExe`.
+- **`CliSession` does what `MainForm.ExecuteOperationAsync` does around an operation** and must be kept in step with it: duplicate strategy lines rejected, `DisabledIndexStore.ConfigName` set, the pre-run check for indexes this tool left disabled (exit code 3), orchestrator events → saved values written after every table, `ClearCompletedTablesMemory`, post-transfer chain (SQL → backup → PowerShell, each only after the previous one succeeded).
+- **Two configuration objects**: `_fileConfig` is what is stored; `_runConfig` is a copy carrying `--tables` / `--failed-from` / `--workers`. Only the three saved-value lists (and `LastBackupPath`) are copied back, so a run-only override never reaches the file. `ConfigManager.SaveConfiguration(config, updateLastUsed: false)` keeps `.lastconfig` (which configuration the window opens) untouched.
+- **Post-transfer actions are never run unless `--post-actions` is given**, even when the configuration has them enabled (the log says they were skipped). With the option, the configuration's own switches apply, as in the window.
+- **`--max-failures`** sets `CopyOrchestrator.MaxFailedTables` (default 1 = stop on the first failure, the window's behaviour, never set by the window). **`--retry-failed`** re-runs `ProcessTablesAsync` while tables are failed and stops without progress — the same loop as the window's **Auto retry failed**.
+- **Output folder** (`--out`, default `Logs\<config>_<time>` next to the program): `run.log`, `result.json` (written by `TryWriteResult`: outcome, exit code, summary, `failedTables` with their log lines, one entry per table incl. `mode` from `DescribeMode`), `progress.json` (rewritten every 5 s), and the `stop` file that the 5 s timer watches (→ `CopyOrchestrator.Stop`). Ctrl+C does the same; a second Ctrl+C ends the process.
+- **Exit codes** (`ExitCodes`): 0 success, 1 tables failed / not processed / a table named in `--tables` was not found, 2 usage or configuration, 3 blocked by disabled indexes, 4 operation failed, 5 post-transfer action failed, 130 stopped.
+- **`ui-snapshot`** creates `MainForm` off-screen and `DrawToBitmap`s every tab to a PNG. It runs on the STA main thread (not through `Task.Run`). `ApplicationConfiguration.Initialize()` must keep its single call site in `Program.cs` (`InitializeUi`): the WinForms source generator emits that class next to the call, a second call site in another namespace breaks the build.
+- When a new prompt (`MessageBox`) is added to an operation in `MainForm`, decide what the command-line mode does instead and add it to `CliSession`.
+
+### Automated Tests
+
+`Tests/Run-Tests.ps1` (PowerShell 7, needs sysadmin on a local SQL Server) is the regression test of the copy logic; run it after every change to `CopyOrchestrator`, `AxDbDataService`, `Tier2DataService` or the stream helpers. Details and how to add a test: `Tests/README.md`.
+
+- It builds the program into `Tests/out/<time>/app` (own `Config` folder — the user's configurations are not touched), creates `DBSyncToolTest_Src` and `DBSyncToolTest_Dst` from `Tests/TestDatabase.sql` (D365-like: `SQLDICTIONARY`, `RECID`, sequences; one table per special case: rowversion, no rowversion, columnstore + rowversion index, change-tracked nonclustered PK, FK-referenced index, trigger, System table) and a SQL login `DBSyncToolTest` with a new random password per run.
+- Every test drives the tool through the command-line mode and then compares source and target with `EXCEPT` in both directions over every column except the rowversion (`Assert-Synced`), and checks that nothing is left disabled or untrusted (`Assert-Clean`).
+- A local SQL Server can play Tier2 because both connection strings trust the server certificate; `ApplicationIntent=ReadOnly` is ignored without an availability group.
+- Timing-dependent tests (a row changed while its table is streamed, a killed source connection) report SKIP instead of failing when they could not catch the moment.
 
 ### SQLDICTIONARY Caching
 
@@ -610,6 +643,22 @@ For tables with `SysRowVersion` column, the tool uses intelligent optimization:
 4. Mode selection:
    - **INCREMENTAL Mode** (changes < threshold): 3-step selective sync
    - **TRUNCATE Mode** (changes ≥ threshold): Full table refresh
+
+### Saved Tier2 Timestamp Cap
+
+The Tier2 timestamp saved for a table decides which rows the next incremental run looks at (`SysRowVersion > saved`). Saving simply the highest rowversion that was read loses a change for good in two cases:
+
+- **Row changed after it was read, while the table was still being read** — the chunked STREAM route reads a table with several queries; a row of an early chunk that changes afterwards gets a rowversion that is still below the highest one a later chunk returns.
+- **Tier2 transaction still open during the read** — a row written by a transaction that commits later carries the rowversion of the moment it was written, which is below the rowversions other sessions committed meanwhile (all routes, including the control query of the optimized route). Seen on a live Tier2: the committed bound stood still for more than 40 s while the counter advanced about 250 per second.
+
+So before anything of a table is read, `CopyOrchestrator.RouteSingleTableAsync` stores Tier2's **committed bound** in `TableInfo.Tier2CommitBound`, and every place that saves a Tier2 timestamp (optimized route, standard route, STREAM route) passes it through `CapTier2Timestamp`: saved = MIN(highest rowversion read, bound).
+
+- The bound is `MIN_ACTIVE_ROWVERSION() - 1` (`Tier2DataService.GetCommittedRowVersionAsync`): every change that commits after that read has a higher rowversion — its transaction is either still open (rowversions at or above `MIN_ACTIVE_ROWVERSION`) or not started yet (above `@@DBTS`). No special permission is needed (works with `db_datareader` on Azure SQL).
+- `GetTier2CommitBoundAsync` shares one value among the workers and re-reads it at most every `CommitBoundMaxAgeSeconds` = 5 s. Reusing an older value is safe: an older bound is only lower. `ResetTier2CommitBound` runs at the start of Process Tables / Retry Failed / Process Selected.
+- When the cap applies, the log says `Tier2 timestamp to save lowered from … to …`. The effect is that the next run copies those rows (again): more work, never a missed row.
+- A transaction that stays open on Tier2 holds the bound back, so every run re-copies what changed since it started. More than `OpenTransactionWarningRowVersions` = 1,000,000 rowversions behind `@@DBTS` is logged as a warning at the start of the run.
+- If Tier2 does not answer the query, a warning is logged once and timestamps are saved uncapped, as before.
+- Tests: "consistency: row changed in the source while the table is being copied" and "consistency: source transaction still open during the copy" in `Tests/Run-Tests.ps1`.
 
 ### INCREMENTAL Mode (3-Step Sync)
 
@@ -733,6 +782,7 @@ Used for tables without SysRowVersion OR when optimization not available:
 - Default: 10 parallel workers
 - Range: Min 1, Max 50 workers
 - Each worker processes one table atomically: fetch → insert → clear memory → next table
+- The first failed table cancels the run (auto-stop); `CopyOrchestrator.MaxFailedTables` (default 1) is how many may fail before that happens — only the command-line mode raises it (`--max-failures`)
 - Memory-efficient: Only N tables in memory at once (where N = parallel workers)
 - Connection pooling enabled with `Max Pool Size=20` in connection string
 
