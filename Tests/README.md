@@ -72,6 +72,8 @@ own `Config` folder.
 - saved-timestamp consistency: a row changed in the source while its table is copied, and a source
   transaction still open during the copy - the next incremental run must pick both up
 - a source connection killed in the middle of a streamed copy
+- saved values written by ten workers at the same time (`SavedValuesRace.ps1`, no database: drives
+  `TimestampManager` / `MaxRecIdManager` directly; needs PowerShell 7.5+, otherwise SKIP)
 - `discover`, `get-sql`, `clear-saved`, post-transfer actions only with `--post-actions`, `ui-snapshot`
 
 Not covered: the window's own click handlers, Request JIT (needs a unified environment and a browser

@@ -452,6 +452,16 @@ Test 'post-transfer actions run only with --post-actions' {
     Assert-Equal 1 (Invoke-TargetSql "SELECT COUNT(*) FROM ZZSMALL WHERE TXT = 'post-transfer'" -Scalar) 'executed with the option'
 }
 
+Test 'saved values: ten workers finishing tables at the same time' {
+    # No database involved: TimestampManager and MaxRecIdManager are driven the way the copy
+    # workers drive them (set a table's values, save all values), with tables being added all
+    # the time as on a first copy. In a child process, so the program's assembly is not loaded here.
+    if ([Environment]::Version.Major -lt 9) { Skip 'needs PowerShell 7.5 or later (.NET 9) to load DBSyncTool.dll' }
+    $out = @(& pwsh -NoProfile -File (Join-Path $PSScriptRoot 'SavedValuesRace.ps1') -Dll (Join-Path $AppDir 'DBSyncTool.dll') -Seconds 10 2>&1)
+    $line = [string]($out | Select-Object -Last 1)
+    Assert-That ($line -like 'PASS*') "no worker failed and every saved value is in the configuration: $($out -join ' ')"
+}
+
 Test 'ui-snapshot: every tab rendered to a PNG' {
     $dir = Join-Path $OutDir 'ui'
     $r = Invoke-Tool @('ui-snapshot', '--out', $dir, '--quiet') -NoConfig -NoOut

@@ -576,6 +576,7 @@ Critical optimization in `Models/SqlDictionaryCache.cs`:
 - `LoadFromConfig()` and `SaveToConfig()` for persistence
 - Auto-saved after each table completion (crash-safe)
 - `TimestampsUpdated` event triggers immediate disk save in MainForm
+- **Thread safety** (same in `MaxRecIdManager`): every worker calls `SetTimestamps` + `SaveToConfig` when its table is done, so several threads are in here at once. All changes and the save run under one lock, and the text is built from the dictionary's own `ToArray()` snapshot. Do not run LINQ (`OrderBy`, `ToList`, ...) straight on the `ConcurrentDictionary`: it copies with `Count` + `CopyTo` and throws "The index is equal to or greater than the length of the array ..." when another worker adds a table in between — that failed a copied table and, through the stop on first failure, the whole run. Test: "saved values: ten workers finishing tables at the same time" (`Tests/SavedValuesRace.ps1`)
 
 ## D365FO Specific Concepts
 
