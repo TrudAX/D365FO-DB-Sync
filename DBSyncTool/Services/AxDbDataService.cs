@@ -279,11 +279,28 @@ namespace DBSyncTool.Services
             var csb = new SqlConnectionStringBuilder(_connectionString);
             DisabledIndexStore.Save(tableName, indexes, csb.DataSource, csb.InitialCatalog);
 
-            foreach (string index in indexes)
+            var disabled = new List<string>();
+            try
             {
-                string sql = $"ALTER INDEX [{index}] ON [{tableName}] DISABLE";
-                _logger($"[AxDB SQL] {sql}");
-                await ExecuteNonQueryAsync(sql, connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+                foreach (string index in indexes)
+                {
+                    string sql = $"ALTER INDEX [{index}] ON [{tableName}] DISABLE";
+                    _logger($"[AxDB SQL] {sql}");
+                    await ExecuteNonQueryAsync(sql, connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+                    disabled.Add(index);
+                }
+            }
+            catch
+            {
+                // A DISABLE failed halfway (lock timeout, an index SQL Server refuses to disable,
+                // Stop). The caller never gets the list, so nothing would rebuild the indexes
+                // already turned off: put them back here. Otherwise the table keeps disabled
+                // indexes and the breadcrumb blocks every later run until Rebuild Indexes is used.
+                if (disabled.Count == 0)
+                    DisabledIndexStore.Remove(tableName);
+                else
+                    await TryRebuildAfterFailureAsync(tableName, disabled, connection);
+                throw;
             }
         }
 
@@ -873,6 +890,48 @@ namespace DBSyncTool.Services
                     $"(marker {StreamIndexSql.MarkerName} + ALTER INDEX ... DISABLE; rebuilt after the load)");
         }
 
+        private bool? _columnstoreGuardNeeded;
+
+        /// <summary>
+        /// Whether this server can have SQL Server bug 3624 (see <see cref="DisableColumnstoreForBulkLoadAsync"/>).
+        /// It was seen on SQL Server 2019 (15.0.4500.2). SQL Server 2022 does not have it: on
+        /// 16.0.4255 TRUNCATE-mode and INCREMENTAL bulk inserts into such a table succeed with both
+        /// indexes enabled. So the workaround is skipped on SQL Server 2022 and later. It stays on
+        /// for older versions, for Azure SQL (its version number is not comparable and the bug was
+        /// not ruled out there) and when the server cannot be identified.
+        /// Asked once per service instance, only when a table has the index combination.
+        /// </summary>
+        private async Task<bool> IsColumnstoreGuardNeededAsync(SqlConnection connection, SqlTransaction? transaction, CancellationToken cancellationToken)
+        {
+            if (_columnstoreGuardNeeded is bool known)
+                return known;
+
+            bool needed = true;
+            try
+            {
+                const string sql = "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int), CAST(SERVERPROPERTY('EngineEdition') AS int)";
+                using var command = new SqlCommand(sql, connection, transaction);
+                command.CommandTimeout = TriggerCommandTimeoutSeconds;
+                using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken) && !reader.IsDBNull(0) && !reader.IsDBNull(1))
+                {
+                    int majorVersion = reader.GetInt32(0);
+                    int engineEdition = reader.GetInt32(1);
+                    bool azure = engineEdition is 5 or 6 or 8;   // Azure SQL Database, Synapse, Managed Instance
+                    needed = azure || majorVersion < 16;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Unknown server: keep the workaround
+            }
+
+            _columnstoreGuardNeeded = needed;
+            if (!needed)
+                _logger("[AxDB] SQL Server 2022 or later: columnstore indexes stay enabled during bulk inserts (the SQL Server 2019 bug 3624 workaround is not needed here)");
+            return needed;
+        }
+
         /// <summary>
         /// Workaround for a SQL Server 2019 bug: SqlBulkCopy into a table that has an enabled
         /// nonclustered columnstore index AND an enabled nonclustered rowstore index containing a
@@ -884,6 +943,10 @@ namespace DBSyncTool.Services
         /// run → rebuilt too; disabled WITHOUT it = D365's own → never touched; a stale marker on
         /// an enabled index is dropped. <paramref name="toRebuild"/> is filled as it goes; the
         /// caller rebuilds it in every outcome (<see cref="RebuildIndexesAsync"/>).
+        /// Only on servers that can have the bug (<see cref="IsColumnstoreGuardNeededAsync"/>):
+        /// elsewhere the columnstore index stays enabled, because disabling it means a full
+        /// rebuild of that index around every insert, however small. Leftovers and stale
+        /// markers are handled on every server.
         /// </summary>
         private async Task DisableColumnstoreForBulkLoadAsync(string tableName, SqlConnection connection,
             List<StreamIndex> toRebuild, CancellationToken cancellationToken, SqlTransaction? transaction = null)
@@ -916,6 +979,10 @@ namespace DBSyncTool.Services
                     // disabled without the marker: disabled by D365 - never touched
                 }
             }
+
+            // The reader is closed: the server check can use the same connection / transaction
+            if (toDisable.Count > 0 && !await IsColumnstoreGuardNeededAsync(connection, transaction, cancellationToken))
+                toDisable.Clear();
 
             if (leftovers.Count == 0 && toDisable.Count == 0 && staleMarkers.Count == 0)
                 return;
