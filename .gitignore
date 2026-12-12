@@ -43,3 +43,7 @@ Desktop.ini
 *.tmp
 *.temp
 *~
+
+# Automated tests and command-line runs
+Tests/out/
+Logs/

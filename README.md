@@ -192,6 +192,78 @@ Write-Host "Uploading $BackupFilePath..."
 # Copy-Item -Path $BackupFilePath -Destination "\\server\share\backups\" -Force
 ```
 
+## Running without the window (command line)
+
+Started with arguments, the tool runs one command without a window and without prompts, writes its
+log and a result file, and exits with a result code. This is how a script, a scheduled task or an AI
+agent runs a configuration and reads the outcome. Started without arguments, the window opens as always.
+
+```powershell
+dotnet DBSyncTool.dll run --config MyConfig
+```
+
+`dotnet DBSyncTool.dll ...` is a console program: it waits, prints the log and sets the exit code.
+`DBSyncTool.exe ...` does the same, but it is a windowed program, so start it with
+`Start-Process -Wait -PassThru` or pipe its output. Both use the `Config` folder next to the
+program, i.e. the same configurations as the window.
+
+| Command | |
+|---|---|
+| `run` | Discover Tables + Process Tables (the **Run All** button) |
+| `discover` | Discover Tables only: lists what would be copied, changes nothing |
+| `get-sql` | Discover, then write the **Get SQL** preview of each table to `<out>\sql` |
+| `rebuild-indexes` | Rebuild the indexes an interrupted load of this tool left disabled |
+| `clear-saved` | Clear saved values (timestamps / MaxRecId) of `--tables`, or of `--all` tables |
+| `list-configs` | List the configurations |
+| `ui-snapshot` | Render the window, one PNG per tab, without showing it (to check a layout change) |
+| `help`, `version` | |
+
+| Option | |
+|---|---|
+| `--config <name>` | Configuration to use, as named in the Config dropdown |
+| `--tables <A,B,...>` | Only these tables: replaces **Tables to Copy** for this run (wildcards allowed), not saved |
+| `--failed-from <result.json>` | `run`: process only the tables an earlier run left unfinished |
+| `--retry-failed <n>` | `run`: when tables fail, run Process Tables again up to n times; finished tables are not copied again |
+| `--max-failures <n>` | `run`: keep going past failed tables and stop only at n failures (default 1: the first failure stops the run, as in the window) |
+| `--post-actions` | `run`: after a run without failed tables, execute the post-transfer actions enabled in the configuration. **Without this option they are never executed.** |
+| `--workers <n>` | Parallel workers for this run, not saved |
+| `--no-save` | Do not write saved values back to the configuration file |
+| `--out <dir>` | Output folder (default `Logs\<config>_<yyyyMMdd_HHmmss>` next to the program) |
+| `--quiet` | Nothing on the console; the log file is still written |
+
+**Output folder**
+
+| File | |
+|---|---|
+| `run.log` | The full log, the same lines the window shows |
+| `result.json` | Outcome, exit code, totals, and one entry per table: status, strategy, route taken, row counts, timings, error. Failed tables also carry their own log lines. |
+| `progress.json` | Rewritten every few seconds during a run: phase, counts, tables in progress |
+| `stop` | Create a file with this name to stop the run cleanly, like the **Stop** button |
+
+**Exit codes**
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Finished, but tables failed or were not processed (see `failedTables` in `result.json`) |
+| 2 | Bad arguments or invalid configuration |
+| 3 | Blocked: indexes left disabled by an earlier load; run `rebuild-indexes` first |
+| 4 | The operation itself failed (connection, SQL error) |
+| 5 | The copy succeeded, a post-transfer action failed |
+| 130 | Stopped (Ctrl+C or the stop file) |
+
+**Typical unattended run**
+
+```powershell
+dotnet DBSyncTool.dll run --config MyConfig --max-failures 20 --retry-failed 2 --out C:\Temp\sync
+# exit code 1: look at failedTables in C:\Temp\sync\result.json, fix the cause, then finish the rest:
+dotnet DBSyncTool.dll run --config MyConfig --failed-from C:\Temp\sync\result.json
+```
+
+Saved values (timestamps, MaxRecIds) are written to the configuration after every table, as in the
+window. Do not run a configuration from the command line while the same configuration is open and
+running in the window.
+
 ## Features
 
 ### Core Functionality
@@ -315,6 +387,19 @@ The first attempt of run A stopped after 2 minutes with error 3624 on GENERALJOU
 - **Log flushes**: every batch commit waits on the transaction log (`WRITELOG`). `ALTER DATABASE AxDB SET DELAYED_DURABILITY = FORCED` for the duration of the copy made the inserts about 4–5× faster. Set it back to `DISABLED` afterwards.
 - **Parallel workers**: with streaming, 6 workers are safe on a 32 GB VM.
 - Pause Windows Update for the duration of a long run — a restart of SQL Server in the middle of the copy fails the tables that were running (**Auto retry failed** or **Process Tables** copies them again).
+
+## Automated tests
+
+`Tests\Run-Tests.ps1` tests the copy logic end to end without a Tier2 environment: it creates two small
+databases on the local SQL Server, runs the tool in its command-line mode through every copy route and
+compares source and target row by row. It needs PowerShell 7, the .NET SDK, `sqlcmd` and a local SQL
+Server where you are sysadmin, takes a few minutes and touches nothing but its own two databases.
+
+```powershell
+pwsh Tests\Run-Tests.ps1
+```
+
+Exit code 0 means every test passed. See [Tests/README.md](Tests/README.md).
 
 ## Notes
 

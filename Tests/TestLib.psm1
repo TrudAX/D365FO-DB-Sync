@@ -1,0 +1,224 @@
+# Helpers for Tests\Run-Tests.ps1: test databases, configuration, running the tool, assertions.
+# SQL here uses Windows authentication (the person running the tests is sysadmin on a dev VM);
+# the tool itself connects with a dedicated SQL login that the test run creates.
+
+$script:Ctx = $null
+
+function Initialize-TestContext {
+    param([string]$Server, [string]$AppDir, [string]$OutDir, [int]$Rows, [string]$Login, [string]$Password)
+    $script:Ctx = [pscustomobject]@{
+        Server = $Server; AppDir = $AppDir; OutDir = $OutDir; Rows = $Rows
+        Source = 'DBSyncToolTest_Src'; Target = 'DBSyncToolTest_Dst'
+        Login = $Login; Password = $Password; ConfigName = 'autotest'; RunNumber = 0
+        BaseRecId = 5637144576L
+    }
+    $script:Ctx
+}
+
+function Get-TestContext { $script:Ctx }
+
+# ---- SQL ----
+
+function Invoke-TestSql {
+    # Rows of a query (as objects), or with -Scalar the first value, or with -NonQuery the affected rows.
+    param([Parameter(Mandatory)][string]$Query, [string]$Database = 'master', [switch]$Scalar, [switch]$NonQuery, [int]$Timeout = 300)
+    $conn = New-Object System.Data.SqlClient.SqlConnection "Server=$($script:Ctx.Server);Database=$Database;Integrated Security=true;TrustServerCertificate=true;Application Name=DBSyncToolTests"
+    $conn.Open()
+    try {
+        $cmd = $conn.CreateCommand(); $cmd.CommandText = $Query; $cmd.CommandTimeout = $Timeout
+        if ($NonQuery) { return $cmd.ExecuteNonQuery() }
+        if ($Scalar) { return $cmd.ExecuteScalar() }
+        $table = New-Object System.Data.DataTable
+        [void](New-Object System.Data.SqlClient.SqlDataAdapter $cmd).Fill($table)
+        $result = foreach ($row in $table.Rows) {
+            $o = [ordered]@{}; foreach ($col in $table.Columns) { $o[$col.ColumnName] = $row[$col] }; [pscustomobject]$o
+        }
+        return @($result)
+    } finally { $conn.Dispose() }
+}
+
+function Invoke-SourceSql { param([string]$Query, [switch]$Scalar) if ($Scalar) { Invoke-TestSql -Database $script:Ctx.Source -Query $Query -Scalar } else { Invoke-TestSql -Database $script:Ctx.Source -Query $Query -NonQuery | Out-Null } }
+function Invoke-TargetSql { param([string]$Query, [switch]$Scalar) if ($Scalar) { Invoke-TestSql -Database $script:Ctx.Target -Query $Query -Scalar } else { Invoke-TestSql -Database $script:Ctx.Target -Query $Query -NonQuery | Out-Null } }
+
+function Reset-TestDatabase {
+    # Recreates the source and/or the target with identical content and gives the tool's login access.
+    param([ValidateSet('Source', 'Target', 'Both')][string]$Which = 'Both')
+    $script = Join-Path $PSScriptRoot 'TestDatabase.sql'
+    $list = @()
+    if ($Which -in 'Source', 'Both') { $list += , @($script:Ctx.Source, 0) }
+    if ($Which -in 'Target', 'Both') { $list += , @($script:Ctx.Target, 1) }
+    foreach ($item in $list) {
+        $db = $item[0]
+        $output = & sqlcmd -S $script:Ctx.Server -E -I -b -v "DB=$db" "ROWS=$($script:Ctx.Rows)" "TRIGGER=$($item[1])" -i $script 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Creating $db failed: $($output -join ' ')" }
+        Invoke-TestSql -Database $db -NonQuery -Query "CREATE USER [$($script:Ctx.Login)] FOR LOGIN [$($script:Ctx.Login)]; ALTER ROLE db_owner ADD MEMBER [$($script:Ctx.Login)];" | Out-Null
+    }
+}
+
+function Remove-TestDatabases {
+    foreach ($db in $script:Ctx.Source, $script:Ctx.Target) {
+        Invoke-TestSql -NonQuery -Query "IF DB_ID('$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END" | Out-Null
+    }
+    Invoke-TestSql -NonQuery -Query "IF SUSER_ID('$($script:Ctx.Login)') IS NOT NULL DROP LOGIN [$($script:Ctx.Login)]" | Out-Null
+}
+
+# ---- configuration ----
+
+function Set-TestConfig {
+    # Writes Config\autotest.json. -Set overrides top-level properties (camelCase, as in the file);
+    # -KeepSavedValues keeps the timestamps / MaxRecIds of the previous run.
+    param([hashtable]$Set = @{}, [switch]$KeepSavedValues)
+    $ctx = $script:Ctx
+    $path = Join-Path $ctx.AppDir "Config\$($ctx.ConfigName).json"
+    $secret = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ctx.Password))
+    $cfg = [ordered]@{
+        configName = $ctx.ConfigName; alias = 'autotest'
+        tier2Connection = [ordered]@{ serverDatabase = "$($ctx.Server)\$($ctx.Source)"; username = $ctx.Login; password = $secret; connectionTimeout = 15; commandTimeout = 600 }
+        axDbConnection = [ordered]@{ serverDatabase = "$($ctx.Server)\$($ctx.Target)"; username = $ctx.Login; password = $secret; connectionTimeout = 15; commandTimeout = 0 }
+        tablesToInclude = 'ZZ*'; tablesToExclude = ''; systemExcludedTables = "SQL*`r`nSys*"; showExcludedTables = $false; fieldsToExclude = ''
+        defaultRecordCount = 1000000; strategyOverrides = ''; parallelWorkers = 4
+        disableIndexesThreshold = 50000; truncateThresholdPercent = 40; truncateAllTables = $false
+        tier2Timestamps = ''; axDBTimestamps = ''; maxTransferredRecIds = ''
+        systemTables = 'ZZSYSTEMTABLE'; copySystemTables = $true; systemTables2 = ''; copySystemTables2 = $false; systemTables3 = ''; copySystemTables3 = $false
+        postTransferSqlScripts = ''; executePostTransferAuto = $false; backupDatabaseEnabled = $false; backupPathPattern = ''
+        powerShellScriptPath = ''; powerShellAutoExecute = $false; lastBackupPath = ''; executePostTransferActions = $false
+    }
+    if ($KeepSavedValues -and (Test-Path $path)) {
+        $old = Get-Content $path -Raw | ConvertFrom-Json
+        foreach ($p in 'tier2Timestamps', 'axDBTimestamps', 'maxTransferredRecIds') { $cfg[$p] = [string]$old.$p }
+    }
+    foreach ($key in $Set.Keys) { $cfg[$key] = $Set[$key] }
+    New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+    $cfg | ConvertTo-Json -Depth 5 | Set-Content $path -Encoding utf8
+}
+
+function Get-TestConfig { Get-Content (Join-Path $script:Ctx.AppDir "Config\$($script:Ctx.ConfigName).json") -Raw | ConvertFrom-Json }
+
+function Get-SavedValue {
+    # The saved Tier2 timestamp / AxDB timestamp / MaxRecId of a table ('' when none).
+    param([Parameter(Mandatory)][string]$Table, [ValidateSet('tier2Timestamps', 'axDBTimestamps', 'maxTransferredRecIds')][string]$Kind = 'tier2Timestamps')
+    $line = ([string](Get-TestConfig).$Kind -split "`r?`n") | Where-Object { $_ -like "$Table,*" } | Select-Object -First 1
+    if ($line) { ($line -split ',', 2)[1].Trim() } else { '' }
+}
+
+# ---- running the tool ----
+
+function Invoke-Tool {
+    # Runs the command-line mode. Returns ExitCode, Result (result.json), Log (run.log lines), Dir.
+    param([Parameter(Mandatory)][string[]]$Arguments, [string]$Name = 'run', [switch]$NoConfig, [switch]$NoOut)
+    $ctx = $script:Ctx; $ctx.RunNumber++
+    $dir = Join-Path $ctx.OutDir ("{0:d3}_{1}" -f $ctx.RunNumber, ($Name -replace '[^A-Za-z0-9_-]', '_'))
+    $all = @($Arguments)
+    if (-not $NoConfig) { $all += @('--config', $ctx.ConfigName) }
+    if (-not $NoOut) { $all += @('--out', $dir, '--quiet') }
+    $console = & dotnet (Join-Path $ctx.AppDir 'DBSyncTool.dll') @all 2>&1
+    $exit = $LASTEXITCODE
+    $resultFile = Join-Path $dir 'result.json'; $logFile = Join-Path $dir 'run.log'
+    [pscustomobject]@{
+        ExitCode = $exit; Dir = $dir; Console = @($console | ForEach-Object { "$_" })
+        Result = $(if (Test-Path $resultFile) { Get-Content $resultFile -Raw | ConvertFrom-Json } else { $null })
+        Log = $(if (Test-Path $logFile) { @(Get-Content $logFile) } else { @() })
+    }
+}
+
+function Start-ToolInBackground {
+    # Starts a run without waiting (for tests that act while it is running). Returns the process and its folder.
+    param([Parameter(Mandatory)][string[]]$Arguments, [string]$Name = 'run')
+    $ctx = $script:Ctx; $ctx.RunNumber++
+    $dir = Join-Path $ctx.OutDir ("{0:d3}_{1}" -f $ctx.RunNumber, ($Name -replace '[^A-Za-z0-9_-]', '_'))
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $all = @("`"$(Join-Path $ctx.AppDir 'DBSyncTool.dll')`"") + $Arguments + @('--config', $ctx.ConfigName, '--out', "`"$dir`"", '--quiet')
+    $process = Start-Process dotnet -ArgumentList $all -NoNewWindow -PassThru
+    [pscustomobject]@{ Process = $process; Dir = $dir }
+}
+
+function Complete-BackgroundTool {
+    param([Parameter(Mandatory)]$Run, [int]$TimeoutSeconds = 300)
+    if (-not $Run.Process.WaitForExit($TimeoutSeconds * 1000)) { try { $Run.Process.Kill() } catch { }; throw "The tool did not finish within $TimeoutSeconds s" }
+    $resultFile = Join-Path $Run.Dir 'result.json'; $logFile = Join-Path $Run.Dir 'run.log'
+    [pscustomobject]@{
+        ExitCode = $Run.Process.ExitCode; Dir = $Run.Dir; Console = @()
+        Result = $(if (Test-Path $resultFile) { Get-Content $resultFile -Raw | ConvertFrom-Json } else { $null })
+        Log = $(if (Test-Path $logFile) { @(Get-Content $logFile) } else { @() })
+    }
+}
+
+function Get-TableResult { param($Run, [string]$Table) $Run.Result.tables | Where-Object { $_.table -eq $Table } | Select-Object -First 1 }
+
+# ---- assertions ----
+
+function Assert-That {
+    param([bool]$Condition, [Parameter(Mandatory)][string]$Message)
+    if (-not $Condition) { throw "Assertion failed: $Message" }
+}
+
+function Assert-Equal {
+    param($Expected, $Actual, [Parameter(Mandatory)][string]$What)
+    if ("$Expected" -ne "$Actual") { throw "Assertion failed: $What - expected '$Expected', got '$Actual'" }
+}
+
+function Assert-LogContains {
+    param($Run, [Parameter(Mandatory)][string]$Pattern, [string]$What)
+    if (-not ($Run.Log | Select-String -Pattern $Pattern -Quiet)) { throw "Assertion failed: the log does not contain '$Pattern'$(if ($What) { " ($What)" })" }
+}
+
+function Compare-TestTable {
+    # Exact comparison of one table between source and target: every column except the rowversion.
+    # -SourceFilter restricts the source side (the set a partial or filtered copy must hold).
+    param([Parameter(Mandatory)][string]$Table, [string]$SourceFilter = '', [string]$TargetFilter = '')
+    $ctx = $script:Ctx
+    $cols = (Invoke-TestSql -Database $ctx.Source -Query "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('$Table') AND system_type_id <> 189 ORDER BY column_id" | ForEach-Object { "[$($_.name)]" }) -join ', '
+    $src = "SELECT $cols FROM [$($ctx.Source)].dbo.[$Table]" + $(if ($SourceFilter) { " WHERE $SourceFilter" })
+    $dst = "SELECT $cols FROM [$($ctx.Target)].dbo.[$Table]" + $(if ($TargetFilter) { " WHERE $TargetFilter" })
+    $r = (Invoke-TestSql -Query "SELECT (SELECT COUNT(*) FROM ($src) s) AS src_rows, (SELECT COUNT(*) FROM ($dst) d) AS dst_rows, (SELECT COUNT(*) FROM ($src EXCEPT $dst) a) AS only_src, (SELECT COUNT(*) FROM ($dst EXCEPT $src) b) AS only_dst")[0]
+    [pscustomobject]@{ Table = $Table; SourceRows = $r.src_rows; TargetRows = $r.dst_rows; OnlyInSource = $r.only_src; OnlyInTarget = $r.only_dst
+        Equal = ($r.only_src -eq 0 -and $r.only_dst -eq 0 -and $r.src_rows -eq $r.dst_rows) }
+}
+
+function Assert-Synced {
+    # The target table(s) must hold exactly the source rows.
+    param([string[]]$Tables = @('ZZLARGE', 'ZZNOROWVER', 'ZZCOLSTORE', 'ZZCHANGETRACK', 'ZZFKPARENT', 'ZZSMALL', 'ZZSYSTEMTABLE'), [string]$SourceFilter = '')
+    foreach ($t in $Tables) {
+        $c = Compare-TestTable -Table $t -SourceFilter $SourceFilter
+        if (-not $c.Equal) { throw "Assertion failed: $t differs - source $($c.SourceRows) rows, target $($c.TargetRows) rows, only in source $($c.OnlyInSource), only in target $($c.OnlyInTarget)" }
+    }
+}
+
+function Get-TargetLeftovers {
+    # Things a copy must never leave behind: disabled triggers / indexes, untrusted foreign keys, markers.
+    Invoke-TestSql -Database $script:Ctx.Target -Query @"
+SELECT 'disabled trigger' AS kind, OBJECT_NAME(parent_id) + '.' + name AS name FROM sys.triggers WHERE is_disabled = 1 AND parent_class = 1
+UNION ALL SELECT 'disabled index', OBJECT_NAME(object_id) + '.' + name FROM sys.indexes WHERE is_disabled = 1
+UNION ALL SELECT 'disabled or untrusted foreign key', OBJECT_NAME(parent_object_id) + '.' + name FROM sys.foreign_keys WHERE is_disabled = 1 OR is_not_trusted = 1
+UNION ALL SELECT 'marker left on index', OBJECT_NAME(ep.major_id) + '.' + i.name FROM sys.extended_properties ep JOIN sys.indexes i ON i.object_id = ep.major_id AND i.index_id = ep.minor_id WHERE ep.class = 7 AND ep.name = N'DBSyncTool_DisabledForLoad'
+"@
+}
+
+function Assert-Clean {
+    $left = @(Get-TargetLeftovers)
+    if ($left.Count -gt 0) { throw "Assertion failed: left behind in the target - $(($left | ForEach-Object { "$($_.kind): $($_.name)" }) -join '; ')" }
+}
+
+function Assert-RunOk {
+    # A run that must have copied everything: exit code 0, target equals source, nothing left behind.
+    param($Run, [string[]]$Tables)
+    Assert-Equal 0 $Run.ExitCode "exit code (message: $($Run.Result.message); failed: $(($Run.Result.failedTables | ForEach-Object { "$($_.table): $($_.error)" }) -join ' | '))"
+    if ($Tables) { Assert-Synced -Tables $Tables } else { Assert-Synced }
+    Assert-Clean
+}
+
+function Wait-ForTargetRows {
+    # Blocks until the target table has at least -Min rows (after it was first seen below -BelowFirst), or the time is up.
+    param([string]$Table, [long]$Min, [long]$BelowFirst = -1, [int]$TimeoutSeconds = 60)
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $armed = ($BelowFirst -lt 0)
+    $q = "SELECT ISNULL(SUM(row_count), 0) FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID('dbo.$Table') AND index_id IN (0, 1)"
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $rows = [long](Invoke-TestSql -Database $script:Ctx.Target -Query $q -Scalar)
+        if (-not $armed) { if ($rows -lt $BelowFirst) { $armed = $true } }
+        elseif ($rows -ge $Min) { return $rows }
+        Start-Sleep -Milliseconds 10
+    }
+    -1
+}
+
+Export-ModuleMember -Function *
