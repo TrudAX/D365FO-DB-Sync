@@ -2154,7 +2154,7 @@ namespace DBSyncTool.Services
                 : null;
 
             // STREAM: large tables whose AxDB content ends up exactly the fetched set anyway
-            // (System, TRUNCATE, whole-table RecId copy without saved timestamps) are piped
+            // (System, TRUNCATE, first copy of a whole table) are piped
             // from the Tier2 reader into SqlBulkCopy instead of being loaded into memory.
             // StreamModeRules never selects optimized-mode tables.
             bool stream = StreamModeRules.ShouldStream(table, out string streamReason);

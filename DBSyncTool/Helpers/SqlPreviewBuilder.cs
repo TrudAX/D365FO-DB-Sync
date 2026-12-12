@@ -145,6 +145,8 @@ namespace DBSyncTool.Helpers
             var sql = new System.Text.StringBuilder();
             sql.AppendLine();
             sql.AppendLine("-- === COLUMNSTORE GUARD (right before every SqlBulkCopy into the table above) ===");
+            sql.AppendLine("-- Applied on SQL Server 2019 and older and on Azure SQL only; SQL Server 2022 and later does not have the bug,");
+            sql.AppendLine("-- there the columnstore index stays enabled (leftovers of an interrupted run are still rebuilt).");
             sql.AppendLine("-- SQL Server bug: a bulk insert into a table with a nonclustered columnstore index AND an enabled");
             sql.AppendLine("-- nonclustered index containing SYSROWVERSION fails with error 3624 and kills the session.");
             sql.AppendLine(StreamIndexSql.ListColumnstoreSql.Replace("@Table", $"N'{StreamIndexSql.QualifiedTable(t)}'"));
