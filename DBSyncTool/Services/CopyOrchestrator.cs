@@ -1199,7 +1199,7 @@ namespace DBSyncTool.Services
                     {
                         // SQL strategy without placeholder: fall back to standard mode
                         table.UseOptimizedMode = false;
-                        await ProcessTableStandardModeAsync(table, cancellationToken);
+                        await ProcessTableStandardOrDeltaFirstAsync(table, cancellationToken);
                         return;
                     }
                 }
@@ -1726,6 +1726,203 @@ namespace DBSyncTool.Services
 
             using var cmd3 = new SqlCommand(updateSeqSql, connection, transaction);
             await cmd3.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// The standard route, comparison first where that pays off (DeltaFirstRules): a table
+        /// that was copied before is compared on its comparison columns, and only when that is
+        /// not possible or too much changed is it fetched in full as before.
+        /// </summary>
+        private async Task ProcessTableStandardOrDeltaFirstAsync(TableInfo table, CancellationToken cancellationToken)
+        {
+            if (DeltaFirstRules.IsEligible(table, out string reason) &&
+                await ProcessTableDeltaFirstAsync(table, reason, cancellationToken))
+                return;
+
+            await ProcessTableStandardModeAsync(table, cancellationToken);
+        }
+
+        /// <summary>
+        /// Comparison-first variant of the standard route (see DeltaFirstRules for the why and
+        /// for eligibility). Instead of fetching every row and comparing afterwards:
+        ///   1. read only the comparison columns of the table's row set from Tier2
+        ///      (RECID, RECVERSION, CREATEDDATETIME / MODIFIEDDATETIME, SYSROWVERSION)
+        ///   2. compare with AxDB - the same comparison as AxDbDataService.InsertDataAsync
+        ///   3. fetch only the modified and new rows in full, then delete + insert them
+        ///      (AxDbDataService.ApplyDeltaAsync, the same statements as the full route)
+        /// Saved values are written exactly as the standard route writes them.
+        ///
+        /// Returns false - with nothing written to AxDB - when the table must take the full
+        /// fetch after all: empty in Tier2, RECVERSION not in both databases, the change is at
+        /// or above the truncate threshold (the full route then reloads the table), or AxDB
+        /// holds too many extra rows (tables with SysRowVersion, same check as the full route).
+        /// Returns true when the table is finished, successfully or with an error.
+        /// </summary>
+        private async Task<bool> ProcessTableDeltaFirstAsync(TableInfo table, string reason, CancellationToken cancellationToken)
+        {
+            try
+            {
+                // STAGE 1: comparison columns only
+                ReleaseTableMemory(table);
+                table.Status = TableStatus.Fetching;
+                table.Error = string.Empty;
+                table.ComparisonUsed = false;
+                table.CompareTimeSeconds = 0;
+                table.DeleteTimeSeconds = 0;
+                table.InsertTimeSeconds = 0;
+                OnTablesUpdated();
+
+                _logger($"[{table.TableName}] Comparison first: {reason}");
+                int recordCount = table.RecIdCount ?? _config.DefaultRecordCount;
+
+                var fetchStopwatch = Stopwatch.StartNew();
+                using DataTable control = await _tier2Service.FetchDataBySqlAsync(
+                    table.TableName, DeltaFirstRules.BuildControlSql(table, recordCount), cancellationToken);
+                table.FetchTimeSeconds = (decimal)fetchStopwatch.Elapsed.TotalSeconds;
+                _logger($"[{table.TableName}] Comparison data: {control.Rows.Count:N0} rows in {table.FetchTimeSeconds:F2}s");
+
+                if (control.Rows.Count == 0)
+                    return false;
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                bool hasSysRowVersion = control.Columns.Contains("SYSROWVERSION");
+
+                // Same check as the full route: AxDB holds far more rows than Tier2 delivers → full reload
+                if (hasSysRowVersion)
+                {
+                    try
+                    {
+                        var countStopwatch = Stopwatch.StartNew();
+                        long axdbTotalCount = await _axDbService.GetRowCountAsync(table.TableName, cancellationToken);
+                        table.CompareTimeSeconds += (decimal)countStopwatch.Elapsed.TotalSeconds;
+
+                        double excessPercent = (double)(axdbTotalCount - control.Rows.Count) / control.Rows.Count * 100;
+                        if (excessPercent > _config.TruncateThresholdPercent)
+                        {
+                            _logger($"[{table.TableName}] Comparison first: AxDB has {axdbTotalCount:N0} rows vs {control.Rows.Count:N0} in Tier2 ({excessPercent:F1}% more) - full fetch instead");
+                            return false;
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger($"[{table.TableName}] Warning: Could not check AxDB row count: {ex.Message}");
+                    }
+                }
+
+                // STAGE 2: compare with AxDB
+                table.Status = TableStatus.Inserting;
+                table.TruncateThresholdPercent = _config.TruncateThresholdPercent;
+                OnTablesUpdated();
+
+                var plan = await _axDbService.CompareControlDataAsync(table, control, cancellationToken);
+                if (plan == null)
+                    return false;
+
+                var comparison = plan.Comparison;
+                long totalChanged = comparison.ModifiedRecIds.Count + comparison.NewRecIds.Count + comparison.DeletedRecIds.Count;
+                double changePercent = (double)totalChanged / control.Rows.Count * 100;
+                double truncateThreshold = _config.TruncateThresholdPercent > 0 ? _config.TruncateThresholdPercent : 40.0;
+                if (changePercent >= truncateThreshold)
+                {
+                    _logger($"[{table.TableName}] Comparison first: {changePercent:F1}% changed >= threshold {truncateThreshold}% - full fetch instead (the table is reloaded)");
+                    return false;
+                }
+
+                // What the full route takes from the fetched rows
+                table.MinRecId = plan.MinRecId;
+                table.RecordsToCopy = control.Rows.Count;
+                long maxRecId = control.AsEnumerable()
+                    .Where(r => r["RecId"] != DBNull.Value)
+                    .Max(r => Convert.ToInt64(r["RecId"]));
+                byte[]? tier2MaxTs = hasSysRowVersion
+                    ? control.AsEnumerable().Select(r => r.Field<byte[]>("SYSROWVERSION")).Where(ts => ts != null).Max(new TimestampComparer())
+                    : null;
+
+                if (totalChanged == 0)
+                {
+                    _logger($"[AxDB] {table.TableName}: All records unchanged, skipping delete/insert");
+                    await _axDbService.UpdateSequenceOnlyAsync(table, cancellationToken);
+                    table.RecordsFetched = 0;
+                }
+                else
+                {
+                    var toInsert = new HashSet<long>(comparison.ModifiedRecIds);
+                    toInsert.UnionWith(comparison.NewRecIds);
+                    var toDelete = new HashSet<long>(comparison.ModifiedRecIds);
+                    toDelete.UnionWith(comparison.DeletedRecIds);
+
+                    // STAGE 3: only the modified and new rows, in full
+                    var rowsStopwatch = Stopwatch.StartNew();
+                    using DataTable rows = await _tier2Service.FetchRowsByRecIdAsync(table, toInsert, cancellationToken);
+                    table.FetchTimeSeconds += (decimal)rowsStopwatch.Elapsed.TotalSeconds;
+                    table.RecordsFetched = rows.Rows.Count;
+                    _logger($"[{table.TableName}] Fetched {rows.Rows.Count:N0} changed rows in {rowsStopwatch.Elapsed.TotalSeconds:F2}s (the full fetch would have read {control.Rows.Count:N0})");
+
+                    // Whole-table copy: rows below the lowest Tier2 RecId go too (same rule as the full route)
+                    bool wholeTable = table.Tier2RowCount > 0 && table.RecordsToCopy > 0 && table.Tier2RowCount <= table.RecordsToCopy;
+                    await _axDbService.ApplyDeltaAsync(table, plan.MinRecId, wholeTable, toDelete, rows, cancellationToken);
+                }
+
+                _logger($"Deleted {table.TableName}: {table.DeleteTimeSeconds:F2}s, Inserted: {table.InsertTimeSeconds:F2}s");
+
+                // Saved values, as the full route
+                if (hasSysRowVersion)
+                {
+                    try
+                    {
+                        using var connection = new SqlConnection(_axDbService.GetConnectionString());
+                        await connection.OpenAsync(cancellationToken);
+                        byte[]? axdbMaxTs = await _axDbService.GetMaxTimestampAsync(table.TableName, connection, null, cancellationToken);
+
+                        if (tier2MaxTs != null && axdbMaxTs != null)
+                        {
+                            tier2MaxTs = CapTier2Timestamp(table, tier2MaxTs);
+                            _timestampManager.SetTimestamps(table.TableName, tier2MaxTs, axdbMaxTs);
+                            _logger($"[{table.TableName}] Timestamps saved: Tier2={TimestampHelper.ToHexString(tier2MaxTs)}, AxDB={TimestampHelper.ToHexString(axdbMaxTs)}");
+                            _timestampManager.SaveToConfig(_config);
+                            OnTimestampsUpdated();
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger($"[{table.TableName}] Warning: Could not save timestamps: {ex.Message}");
+                    }
+                }
+                else if (maxRecId > 0)
+                {
+                    _maxRecIdManager.SetMaxRecId(table.TableName, maxRecId);
+                    _maxRecIdManager.SaveToConfig(_config);
+                    OnMaxRecIdsUpdated();
+                    _logger($"[{table.TableName}] MaxRecId saved for fallback mode optimization: {maxRecId}");
+                }
+
+                // The size actually transferred: the comparison data is a small fraction of the rows
+                table.EstimatedSizeMB = table.BytesPerRow > 0 && table.RecordsFetched > 0
+                    ? (decimal)table.BytesPerRow * table.RecordsFetched / 1_000_000m
+                    : 0;
+
+                table.Status = TableStatus.Inserted;
+                table.Error = string.Empty;
+
+                var totalTime = table.FetchTimeSeconds + table.CompareTimeSeconds + table.DeleteTimeSeconds + table.InsertTimeSeconds;
+                _logger($"Completed {table.TableName} (comparison first): Total time {totalTime:F2}s (Fetch: {table.FetchTimeSeconds:F2}s, Compare: {table.CompareTimeSeconds:F2}s, Delete: {table.DeleteTimeSeconds:F2}s, Insert: {table.InsertTimeSeconds:F2}s)");
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                table.Status = TableStatus.FetchError;
+                table.Error = "Cancelled";
+                _logger($"Cancelled {table.TableName}");
+                throw;
+            }
+            catch (Exception ex)
+            {
+                table.Status = table.Status == TableStatus.Fetching ? TableStatus.FetchError : TableStatus.InsertError;
+                table.Error = ex.Message;
+                _logger($"ERROR processing {table.TableName}: {ex.Message}");
+                return true;
+            }
         }
 
         /// <summary>
@@ -2260,8 +2457,8 @@ namespace DBSyncTool.Services
                 return;
             }
 
-            // Standard mode
-            await ProcessTableStandardModeAsync(table, cancellationToken);
+            // Standard mode (comparison first for a table that was copied before)
+            await ProcessTableStandardOrDeltaFirstAsync(table, cancellationToken);
         }
 
         /// <summary>

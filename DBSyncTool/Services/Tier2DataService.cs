@@ -333,6 +333,8 @@ namespace DBSyncTool.Services
         /// <summary>
         /// The full rows of the given RecIds, read in batches of <see cref="RecIdFetch.BatchSize"/>
         /// on one connection. A RecId that no longer exists in Tier2 simply returns no row.
+        /// Used for the missing rows of the incremental route that have no SysRowVersion value,
+        /// and by the comparison-first route for the changed and new rows its comparison found.
         /// </summary>
         public async Task<DataTable> FetchRowsByRecIdAsync(TableInfo table, IReadOnlyCollection<long> recIds, CancellationToken cancellationToken)
         {

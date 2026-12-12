@@ -1419,6 +1419,150 @@ namespace DBSyncTool.Services
             }
         }
 
+        /// <summary>What <see cref="CompareControlDataAsync"/> found.</summary>
+        public sealed class DeltaPlan
+        {
+            public required ComparisonResult Comparison { get; init; }
+            /// <summary>Lowest RecId of the Tier2 row set (the comparison covers AxDB rows from here up).</summary>
+            public long MinRecId { get; init; }
+        }
+
+        /// <summary>
+        /// Comparison-first route: the delta comparison of <see cref="InsertDataAsync"/>, run on
+        /// the comparison columns alone (<paramref name="controlData"/>: RECID, RECVERSION and,
+        /// where present, CREATEDDATETIME / MODIFIEDDATETIME) instead of on the fully fetched
+        /// rows. Same helpers, same rules, so the same rows come out as unchanged / modified /
+        /// new / deleted. Returns null when RECVERSION is not in both databases (no comparison
+        /// possible - the caller falls back to the full fetch).
+        /// Sets the comparison counters and CompareTimeSeconds of <paramref name="tableInfo"/>.
+        /// </summary>
+        public async Task<DeltaPlan?> CompareControlDataAsync(TableInfo tableInfo, DataTable controlData, CancellationToken cancellationToken)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+
+            var compareStopwatch = Stopwatch.StartNew();
+
+            var axDbColumns = await GetAxDbComparisonColumnsAsync(tableInfo.TableName, connection, null, cancellationToken);
+            var context = BuildComparisonContext(controlData, axDbColumns);
+            if (!context.CanCompare)
+            {
+                _logger($"[AxDB] {tableInfo.TableName}: RECVERSION not in both databases, using full sync");
+                return null;
+            }
+
+            string mode = context.IsFallbackMode
+                ? "RECVERSION only (RECVERSION=1 excluded)"
+                : $"RECVERSION + {(context.HasCreatedDateTime ? "CREATEDDATETIME " : "")}{(context.HasModifiedDateTime ? "MODIFIEDDATETIME" : "")}".Trim();
+            _logger($"[AxDB] {tableInfo.TableName}: Comparison mode: {mode}");
+
+            long minRecId = GetMinRecId(controlData);
+            var axDbVersions = await GetAxDbVersionMapAsync(tableInfo.TableName, minRecId, context, connection, null, cancellationToken);
+            var comparison = CompareRecords(controlData, axDbVersions, context, tableInfo.StoredMaxRecId);
+
+            compareStopwatch.Stop();
+            tableInfo.CompareTimeSeconds += (decimal)compareStopwatch.Elapsed.TotalSeconds;
+            tableInfo.ComparisonUsed = true;
+            tableInfo.UnchangedCount = comparison.UnchangedRecIds.Count;
+            tableInfo.ModifiedCount = comparison.ModifiedRecIds.Count;
+            tableInfo.NewInTier2Count = comparison.NewRecIds.Count;
+            tableInfo.DeletedFromAxDbCount = comparison.DeletedRecIds.Count;
+
+            _logger($"[AxDB] Compared {tableInfo.TableName}: {comparison.UnchangedRecIds.Count:N0} unchanged, " +
+                    $"{comparison.ModifiedRecIds.Count:N0} modified, {comparison.NewRecIds.Count:N0} new, " +
+                    $"{comparison.DeletedRecIds.Count:N0} deleted in {compareStopwatch.Elapsed.TotalSeconds:F2}s");
+
+            return new DeltaPlan { Comparison = comparison, MinRecId = minRecId };
+        }
+
+        /// <summary>
+        /// Comparison-first route, nothing changed: only the sequence is moved, exactly as
+        /// <see cref="InsertDataAsync"/> does when its comparison finds every record unchanged.
+        /// </summary>
+        public async Task UpdateSequenceOnlyAsync(TableInfo tableInfo, CancellationToken cancellationToken)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await UpdateSequenceAsync(tableInfo, connection, null, cancellationToken);
+        }
+
+        /// <summary>
+        /// Comparison-first route: writes the delta to AxDB - the delete and insert steps of
+        /// <see cref="InsertDataAsync"/>'s comparison branch, in the same order: disable triggers →
+        /// (whole-table copy) delete below the lowest Tier2 RecId → delete the modified and
+        /// deleted RecIds → bulk insert the modified and new rows → enable triggers → sequence.
+        /// The table is not emptied, so no index is disabled and the insert uses the normal
+        /// batches. Sets DeleteTimeSeconds and InsertTimeSeconds; returns the rows inserted.
+        /// </summary>
+        public async Task<int> ApplyDeltaAsync(
+            TableInfo tableInfo,
+            long minRecId,
+            bool deleteBelowMinRecId,
+            IReadOnlyCollection<long> recIdsToDelete,
+            DataTable? rowsToInsert,
+            CancellationToken cancellationToken)
+        {
+            using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+
+            var columnstoreToRebuild = new List<StreamIndex>();  // disabled for the bulk insert (SQL Server bug), rebuilt in every outcome
+            int rowCount = rowsToInsert?.Rows.Count ?? 0;
+
+            try
+            {
+                _logger($"[AxDB] {tableInfo.TableName}: Will delete {recIdsToDelete.Count:N0}, insert {rowCount:N0}");
+
+                string disableTriggersSql = $"ALTER TABLE [{tableInfo.TableName}] DISABLE TRIGGER ALL";
+                _logger($"[AxDB SQL] {disableTriggersSql}");
+                await ExecuteNonQueryAsync(disableTriggersSql, connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+
+                var deleteStopwatch = Stopwatch.StartNew();
+                if (deleteBelowMinRecId)
+                    await DeleteBelowMinRecIdAsync(tableInfo.TableName, minRecId, connection, null, cancellationToken);
+                await DeleteByRecIdListAsync(tableInfo.TableName, recIdsToDelete, connection, null, cancellationToken);
+                deleteStopwatch.Stop();
+                tableInfo.DeleteTimeSeconds = (decimal)deleteStopwatch.Elapsed.TotalSeconds;
+
+                _logger($"[AxDB] Bulk inserting {rowCount} rows into {tableInfo.TableName}");
+                var insertStopwatch = Stopwatch.StartNew();
+                if (rowCount > 0)
+                {
+                    await DisableColumnstoreForBulkLoadAsync(tableInfo.TableName, connection, columnstoreToRebuild, cancellationToken);
+                    await BulkInsertAsync(rowsToInsert!, tableInfo.TableName, false, connection, cancellationToken);
+
+                    if (columnstoreToRebuild.Count > 0)
+                    {
+                        var rebuildFailures = await RebuildIndexesAsync(tableInfo.TableName, columnstoreToRebuild, connection, new StreamInsertResult());
+                        columnstoreToRebuild.Clear();
+                        if (rebuildFailures.Count > 0)
+                            throw new IndexRebuildException(string.Join(" | ", rebuildFailures), null);
+                    }
+                }
+                insertStopwatch.Stop();
+                tableInfo.InsertTimeSeconds = (decimal)insertStopwatch.Elapsed.TotalSeconds;
+
+                string enableTriggersSql = $"ALTER TABLE [{tableInfo.TableName}] ENABLE TRIGGER ALL";
+                _logger($"[AxDB SQL] {enableTriggersSql}");
+                await ExecuteNonQueryAsync(enableTriggersSql, connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
+
+                await UpdateSequenceAsync(tableInfo, connection, null, cancellationToken);
+                return rowCount;
+            }
+            catch
+            {
+                await RebuildColumnstoreAfterFailureAsync(tableInfo.TableName, columnstoreToRebuild);
+                try
+                {
+                    await EnableTriggersAfterFailureAsync(tableInfo.TableName, connection);
+                }
+                catch
+                {
+                    // Ignore errors when re-enabling triggers
+                }
+                throw;
+            }
+        }
+
         /// <summary>
         /// Clears the rows this copy is about to replace. Returns true when the table was left
         /// completely empty (TRUNCATE, or its DELETE fallback), which lets the caller load it

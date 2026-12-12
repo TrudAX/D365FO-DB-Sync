@@ -213,6 +213,63 @@ Test 'table without SysRowVersion: first copy is streamed, later runs write only
     Assert-Equal 3 $t.comparison.modified 'modified rows found by the delta comparison'
     Assert-Equal 1 $t.comparison.deletedFromAxDb 'deleted rows found by the delta comparison'
 }
+Test 'comparison first: a table copied before fetches only its changed rows' {
+    Use-Synced
+    $script:SourceDirty = $true
+    $max = $base + [long]($Rows / 5)
+    Invoke-SourceSql @"
+UPDATE ZZNOROWVER SET QTY = QTY + 1, RECVERSION = RECVERSION + 1, MODIFIEDDATETIME = '2026-02-01' WHERE RECID IN ($($base + 10), $($base + 20), $($base + 30), $($base + 40), $($base + 50));
+DELETE FROM ZZNOROWVER WHERE RECID = $($base + 60);
+INSERT ZZNOROWVER SELECT $max + v.n, 1, 5637144576, 'usmf', CONCAT('N', v.n), v.n, '2026-02-01', '2026-02-01' FROM (SELECT TOP 2 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) v;
+"@
+    Invoke-TargetSql @"
+UPDATE ZZNOROWVER SET QTY = -5, RECVERSION = RECVERSION + 1000 WHERE RECID IN ($($base + 70), $($base + 80), $($base + 90));
+DELETE FROM ZZNOROWVER WHERE RECID IN ($($base + 100), $($base + 110));
+INSERT ZZNOROWVER SELECT $base + 900000000, 1, 5637144576, 'usmf', 'JUNK', 1, '2026-02-01', '2026-02-01';
+"@
+    $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'delta_first'
+    Assert-RunOk $r -Tables ZZNOROWVER
+    Assert-LogContains $r '\[ZZNOROWVER\] Comparison first' 'the comparison-first route was taken'
+    $t = Get-TableResult $r ZZNOROWVER
+    Assert-Equal 8 $t.comparison.modified 'modified rows (5 changed in the source, 3 edited in the target)'
+    Assert-Equal 4 $t.comparison.newInTier2 'new rows (2 new in the source, 2 deleted in the target)'
+    Assert-Equal 2 $t.comparison.deletedFromAxDb 'rows to delete (1 deleted in the source, 1 junk row in the target)'
+    Assert-Equal 12 $t.recordsFetched 'only the modified and new rows were fetched in full'
+    Assert-That ((Get-SavedValue ZZNOROWVER maxTransferredRecIds) -eq "$($max + 2)") 'MaxRecId saved from the comparison data'
+
+    # nothing changed: nothing is fetched or written
+    $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'delta_first_unchanged'
+    Assert-RunOk $r -Tables ZZNOROWVER
+    Assert-LogContains $r 'ZZNOROWVER: All records unchanged' 'unchanged table'
+    Assert-Equal 0 (Get-TableResult $r ZZNOROWVER).recordsFetched 'rows fetched for an unchanged table'
+}
+
+Test 'comparison first: too many changes fall back to the full reload' {
+    Use-Synced
+    Invoke-TargetSql 'UPDATE ZZNOROWVER SET QTY = -5, RECVERSION = RECVERSION + 1000 WHERE RECID % 5 < 3'
+    $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'delta_first_fallback'
+    Assert-RunOk $r -Tables ZZNOROWVER
+    Assert-LogContains $r '\[ZZNOROWVER\] Comparison first: .*% changed >= threshold' 'the threshold sends the table to the full route'
+    Assert-LogContains $r 'ZZNOROWVER: Change percentage .* switching to TRUNCATE mode' 'the full route reloads the table'
+}
+
+Test 'comparison first: SQL strategy that selects * from its own table' {
+    Use-Fresh
+    $script:SourceDirty = $true
+    $limit = [long]($Rows / 6)
+    Invoke-TargetSql 'TRUNCATE TABLE ZZNOROWVER'
+    Set-TestConfig -Set @{ strategyOverrides = "ZZNOROWVER|sql:SELECT * FROM ZZNOROWVER WHERE QTY <= $limit" }
+    $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'delta_sql_first'
+    Assert-Equal 0 $r.ExitCode 'exit code of the first copy'
+    Assert-Synced -Tables ZZNOROWVER -SourceFilter "QTY <= $limit"
+    Invoke-SourceSql "UPDATE ZZNOROWVER SET CODE = CONCAT(CODE, 'x'), RECVERSION = RECVERSION + 1, MODIFIEDDATETIME = '2026-02-01' WHERE RECID % 1000 = 5; DELETE FROM ZZNOROWVER WHERE RECID % 1000 = 6;"
+    $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'delta_sql_second'
+    Assert-Equal 0 $r.ExitCode 'exit code of the second run'
+    Assert-LogContains $r '\[ZZNOROWVER\] Comparison first' 'the comparison-first route was taken for the SQL strategy'
+    Assert-That ((Get-TableResult $r ZZNOROWVER).recordsFetched -lt 200) "only changed rows fetched ($((Get-TableResult $r ZZNOROWVER).recordsFetched))"
+    Assert-Synced -Tables ZZNOROWVER -SourceFilter "QTY <= $limit"
+    Assert-Clean
+}
 Test 'incremental: change above the threshold switches to TRUNCATE' {
     Use-Synced
     Invoke-TargetSql 'UPDATE ZZLARGE SET RECVERSION = RECVERSION + 1000 WHERE RECID % 5 < 3'
@@ -538,4 +595,5 @@ Write-Host ("`n{0} passed, {1} failed, {2} skipped in {3}s. Details: {4}" -f $su
 
 if (-not $KeepDatabases) { try { Remove-TestDatabases } catch { Write-Host "Could not remove the test databases: $($_.Exception.Message)" } }
 exit $(if ($failed -gt 0) { 1 } else { 0 })
+
 

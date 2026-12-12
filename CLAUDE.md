@@ -541,6 +541,29 @@ Unified sandbox / developer environments (UDE) managed in the Power Platform adm
 - A local SQL Server can play Tier2 because both connection strings trust the server certificate; `ApplicationIntent=ReadOnly` is ignored without an availability group.
 - Timing-dependent tests (a row changed while its table is streamed, a killed source connection) report SKIP instead of failing when they could not catch the moment.
 
+### Comparison-First Delta (standard route, tables copied before)
+
+The standard route fetches a table's whole row set and only then compares it with AxDB on RECVERSION (+ CREATEDDATETIME / MODIFIEDDATETIME) to find the rows that changed. For a table that was copied before, almost all of that fetch is thrown away: with one configuration 874 tables / 43 million rows / 17.7 GB were read from Tier2 on **every** run this way (680 of them tables without SysRowVersion, which never reach the optimized mode). The comparison needs only a few columns, so such a table is compared **before** its rows are fetched (`CopyOrchestrator.ProcessTableDeltaFirstAsync`, called from `ProcessTableStandardOrDeltaFirstAsync`):
+
+1. Tier2: the table's own query with only the comparison columns — `DeltaFirstRules.BuildControlSql`: `SELECT TOP (n) [RECID], [RECVERSION], [CREATEDDATETIME], [MODIFIEDDATETIME], [SYSROWVERSION] FROM [T] ORDER BY RecId DESC` (the columns the table has; for a SQL strategy the template with `*` replaced by them).
+2. AxDB: `AxDbDataService.CompareControlDataAsync` — the same `GetAxDbComparisonColumnsAsync` / `GetAxDbVersionMapAsync` / `CompareRecords` calls as `InsertDataAsync`, so the same rows are classified unchanged / modified / new / deleted (incl. the MaxRecId rule for RECVERSION = 1).
+3. Nothing changed → only `UpdateSequenceAsync` (as before). Otherwise Tier2: `Tier2DataService.FetchRowsByRecIdAsync` reads the modified and new rows in full, `WHERE RecId IN (…)` in batches of `RecIdFetch.BatchSize` = 2,000 (the same helper the incremental route uses for missing rows without a SysRowVersion value), and `AxDbDataService.ApplyDeltaAsync` writes them with the statements of the full route's comparison branch, in the same order (disable triggers → `DELETE … RecId < @MinRecId` for a whole-table copy → batched delete of modified + deleted RecIds → bulk insert → enable triggers → sequence).
+4. Saved values as in the full route: MaxRecId = MAX(RecId) of the comparison data, or (table with SysRowVersion) the capped Tier2 timestamp + AxDB timestamp.
+
+**Falls back to the full fetch**, with nothing written to AxDB before (`ProcessTableDeltaFirstAsync` returns false and `ProcessTableStandardModeAsync` runs as always): the comparison query returns no rows; RECVERSION is not in both databases; changed% ≥ `TruncateThresholdPercent` (the full route then reloads the table); AxDB holds more than `TruncateThresholdPercent` extra rows (tables with SysRowVersion, the smart-truncate check).
+
+**Eligibility** (`Helpers/DeltaFirstRules.IsEligible`, pure, also used by Get SQL):
+- RecId or SQL strategy, no `-truncate` / Force truncate mode, the table has RECID and RECVERSION
+- **copied before**: a saved MaxRecId, or both saved timestamps (a SQL strategy without `@sysRowVersionFilter` has timestamps but still takes the standard route, e.g. `BATCH|…|sql: SELECT TOP(@recordCount) * FROM BATCH ORDER BY …`). A first copy is fetched in full or streamed.
+- at least `MinRows` = 10,000 rows or `MinSizeMB` = 10 MB to fetch; smaller tables keep the single full fetch
+- a SQL strategy only when it is `SELECT [TOP (n)] * FROM <the table> …` with one asterisk (`RecIdFetch.RowsAreTableRows`): then fetching the changed rows by RecId returns exactly what the strategy would have returned for them. Own column lists, joins and `alias.*` keep the full fetch.
+
+**Keep in sync**: the comparison and the delete/insert statements exist twice, in `InsertDataAsync` (full route) and in `CompareControlDataAsync` / `ApplyDeltaAsync`. A change to the delta rules must be made in both, and `SqlPreviewBuilder.GenerateSqlForTableStandard` (section COMPARISON FIRST) describes this route.
+
+- The grid shows the same counters as the full route (Unchanged / Modified / New / Deleted); **Records Fetched** is the number of full rows fetched, and **Est Size (MB)** becomes the size actually transferred.
+- Memory: the comparison data of 1,000,000 rows is about 100–150 MB instead of the full rows.
+- Tests: the three `comparison first: …` tests in `Tests/Run-Tests.ps1`.
+
 ### SQLDICTIONARY Caching
 
 Critical optimization in `Models/SqlDictionaryCache.cs`:

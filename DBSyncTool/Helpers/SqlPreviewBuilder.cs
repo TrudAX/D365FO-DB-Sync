@@ -7,7 +7,7 @@ namespace DBSyncTool.Helpers
     /// <summary>
     /// Builds the "Get SQL" preview: the operations a table will go through, without running
     /// them. Mirrors CopyOrchestrator.ProcessSingleTableAsync / ProcessTableOptimizedAsync /
-    /// ProcessTableStandardModeAsync / ProcessTableStreamModeAsync and AxDbDataService.InsertDataAsync /
+    /// ProcessTableStandardModeAsync / ProcessTableDeltaFirstAsync / ProcessTableStreamModeAsync and AxDbDataService.InsertDataAsync /
     /// StreamInsertAsync - keep in sync.
     /// </summary>
     public static class SqlPreviewBuilder
@@ -391,6 +391,27 @@ namespace DBSyncTool.Helpers
             bool truncateGiven = table.UseTruncate;
 
             AppendPreviewHeader(sql, table, "STANDARD - fetch, then compare or truncate", reason, config, false);
+
+            // Comparison first (CopyOrchestrator.ProcessTableDeltaFirstAsync) - keep in sync
+            if (DeltaFirstRules.IsEligible(table, out string deltaFirstReason))
+            {
+                int recordCount = table.RecIdCount ?? config.DefaultRecordCount;
+                sql.AppendLine("-- === COMPARISON FIRST ===");
+                sql.AppendLine($"-- {deltaFirstReason}");
+                sql.AppendLine("-- Only the comparison columns are read from Tier2:");
+                sql.AppendLine(DeltaFirstRules.BuildControlSql(table, recordCount));
+                sql.AppendLine("-- They are compared with AxDB exactly as in branch B below. Then:");
+                if (hasSysRowVersion)
+                    sql.AppendLine($"--   AxDB holds more than {config.TruncateThresholdPercent}% extra rows  → the full fetch below (steps 1-3)");
+                sql.AppendLine("--   RECVERSION is not in both databases    → the full fetch below (steps 1-3)");
+                sql.AppendLine($"--   changed% >= {config.TruncateThresholdPercent}%                        → the full fetch below (steps 1-3), the table is reloaded");
+                sql.AppendLine("--   nothing modified/new/deleted           → no fetch, no DELETE, no INSERT (sequence update still runs)");
+                sql.AppendLine($"--   otherwise only the modified and new rows are fetched in full, in batches of {RecIdFetch.BatchSize:N0}:");
+                sql.AppendLine(RecIdFetch.BuildSql(table, Array.Empty<long>()).Replace("IN ()", "IN (<modified + new RecIds>)"));
+                sql.AppendLine("--   and written with the delta statements of branch B3 below (steps 4 and 5 as below).");
+                sql.AppendLine("-- Steps 1-3 describe the full fetch, which is only used in the cases marked above.");
+                sql.AppendLine();
+            }
 
             // Step 1: fetch
             sql.AppendLine("-- === STEP 1: FETCH FROM TIER2 ===");
