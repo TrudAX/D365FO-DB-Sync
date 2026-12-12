@@ -365,6 +365,7 @@ namespace DBSyncTool.Helpers
             if (hasSysRowVersion)
             {
                 sql.AppendLine("-- Tier2 timestamp = MAX(SysRowVersion) of the streamed rows");
+                sql.AppendLine("--   never above Tier2's committed rowversion read before the table: SELECT MIN_ACTIVE_ROWVERSION() - 1");
                 sql.AppendLine($"SELECT MAX(SysRowVersion) FROM [{t}]             -- AxDB timestamp");
                 sql.AppendLine("-- Both are saved to the config, so the next run uses OPTIMIZED mode (and no longer streams");
                 sql.AppendLine("-- unless -truncate / Force truncate mode is set)");
@@ -493,6 +494,7 @@ namespace DBSyncTool.Helpers
             {
                 sql.AppendLine($"SELECT MAX(SysRowVersion) FROM [{table.TableName}]             -- AxDB timestamp");
                 sql.AppendLine("-- Tier2 timestamp = MAX(SysRowVersion) of the fetched rows");
+                sql.AppendLine("--   never above Tier2's committed rowversion read before the table: SELECT MIN_ACTIVE_ROWVERSION() - 1");
                 sql.AppendLine("-- Both are saved to the config, so the next run uses OPTIMIZED mode");
             }
             else
@@ -614,6 +616,7 @@ namespace DBSyncTool.Helpers
             sql.AppendLine("-- === SAVED VALUES (both branches) ===");
             sql.AppendLine($"SELECT MAX(SysRowVersion) FROM [{table.TableName}]             -- new AxDB timestamp");
             sql.AppendLine("-- New Tier2 timestamp = MAX(SysRowVersion) of the control rows");
+            sql.AppendLine("--   never above Tier2's committed rowversion read before the table: SELECT MIN_ACTIVE_ROWVERSION() - 1");
 
             return sql.ToString();
         }    }
