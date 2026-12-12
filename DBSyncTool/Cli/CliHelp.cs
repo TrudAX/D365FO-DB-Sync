@@ -19,6 +19,8 @@ COMMANDS
   rebuild-indexes   Rebuild the indexes an interrupted load of this tool left disabled
   clear-saved       Clear saved values (timestamps / MaxRecId) of --tables, or of --all tables
   list-configs      List the configurations in the Config folder
+  ui-snapshot       Render the window, one PNG per tab, to the output folder without showing it
+                    (to check a layout change; opens the last used configuration, runs nothing)
   version           Print the program version
   help              This text
 

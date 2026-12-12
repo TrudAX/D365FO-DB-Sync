@@ -9,7 +9,8 @@ namespace DBSyncTool.Cli
         Run,
         GetSql,
         RebuildIndexes,
-        ClearSaved
+        ClearSaved,
+        UiSnapshot
     }
 
     /// <summary>Process exit codes of the command-line mode (see <see cref="CliHelp"/>).</summary>
@@ -174,6 +175,8 @@ namespace DBSyncTool.Cli
                     return CliCommand.RebuildIndexes;
                 case "clear-saved":
                     return CliCommand.ClearSaved;
+                case "ui-snapshot":
+                    return CliCommand.UiSnapshot;
                 default:
                     throw new CliUsageException($"Unknown command: {text}");
             }
@@ -222,6 +225,7 @@ namespace DBSyncTool.Cli
             CliCommand.GetSql => "get-sql",
             CliCommand.RebuildIndexes => "rebuild-indexes",
             CliCommand.ClearSaved => "clear-saved",
+            CliCommand.UiSnapshot => "ui-snapshot",
             CliCommand.Version => "version",
             _ => "help"
         };

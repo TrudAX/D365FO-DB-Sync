@@ -15,7 +15,8 @@ namespace DBSyncTool.Cli
     /// </summary>
     public static class CliRunner
     {
-        public static int Run(string[] args)
+        /// <param name="initializeUi">Program's WinForms initialization, needed only by ui-snapshot.</param>
+        public static int Run(string[] args, Action initializeUi)
         {
             ConsoleAttach.TryAttach();
 
@@ -47,6 +48,10 @@ namespace DBSyncTool.Cli
                         foreach (string name in new ConfigManager().GetAvailableConfigurations())
                             Console.Out.WriteLine(name);
                         return ExitCodes.Success;
+
+                    case CliCommand.UiSnapshot:
+                        // Creates the window: must stay on this (STA) thread
+                        return UiSnapshot.Run(options, initializeUi);
                 }
 
                 // No UI thread and no synchronization context here: run on the pool and wait
