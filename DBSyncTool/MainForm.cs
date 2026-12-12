@@ -1,4 +1,4 @@
-﻿using DBSyncTool.Helpers;
+using DBSyncTool.Helpers;
 using DBSyncTool.Models;
 using DBSyncTool.Services;
 using System.ComponentModel;
@@ -31,6 +31,7 @@ namespace DBSyncTool
         public MainForm()
         {
             InitializeComponent();
+            InitializeJitAccessControls();
             _configManager = new ConfigManager();
             _tablesBindingList = new BindingList<TableInfo>();
 
@@ -334,6 +335,7 @@ namespace DBSyncTool
             txtAxDbUsername.Text = _currentConfig.AxDbConnection.Username;
             txtAxDbPassword.Text = _currentConfig.AxDbConnection.Password;
             nudAxDbCmdTimeout.Value = _currentConfig.AxDbConnection.CommandTimeout;
+            LoadJitSettingsIntoUI();
 
             nudParallelWorkers.Value = _currentConfig.ParallelWorkers;
             nudDisableIndexesThreshold.Value = Math.Max(0,
@@ -423,6 +425,7 @@ namespace DBSyncTool
             _currentConfig.AxDbConnection.Username = txtAxDbUsername.Text;
             _currentConfig.AxDbConnection.Password = txtAxDbPassword.Text;
             _currentConfig.AxDbConnection.CommandTimeout = (int)nudAxDbCmdTimeout.Value;
+            SaveJitSettingsFromUI();
 
             _currentConfig.ParallelWorkers = (int)nudParallelWorkers.Value;
             _currentConfig.DisableIndexesThreshold = (int)nudDisableIndexesThreshold.Value;
@@ -639,6 +642,7 @@ namespace DBSyncTool
             btnProcessSelected.Enabled = !_isExecuting && hasSelection && _orchestrator != null;
             btnRunAll.Enabled = !_isExecuting;
             btnStop.Enabled = _isExecuting;
+            UpdateJitButtonStates();
 
             // Menu items enabled/disabled state
             saveToolStripMenuItem.Enabled = !_isExecuting;
@@ -872,6 +876,7 @@ namespace DBSyncTool
                 SaveConfigurationFromUI();
                 UnsubscribeOrchestratorEvents();
                 _orchestrator = new CopyOrchestrator(_currentConfig, Log);
+                AttachJitRenewal(_orchestrator);
                 _orchestrator.TablesUpdated += Orchestrator_TablesUpdated;
                 _orchestrator.StatusUpdated += Orchestrator_StatusUpdated;
                 _orchestrator.TimestampsUpdated += Orchestrator_TimestampsUpdated;
@@ -1023,7 +1028,7 @@ namespace DBSyncTool
                         _pendingStrategyClears.Remove(table.TableName);
                     }
                 }
-            }, autoRetryFailed: true);
+            }, autoRetryFailed: true, longRun: true);
         }
 
         private async void BtnRetryFailed_Click(object sender, EventArgs e)
@@ -1036,7 +1041,7 @@ namespace DBSyncTool
                     SaveConfigurationFromUI();
                     await _orchestrator.RetryFailedAsync();
                 }
-            }, autoRetryFailed: true);
+            }, autoRetryFailed: true, longRun: true);
         }
 
         private async void BtnProcessSelected_Click(object sender, EventArgs e)
@@ -1102,6 +1107,7 @@ namespace DBSyncTool
                 SaveConfigurationFromUI();
                 UnsubscribeOrchestratorEvents();
                 _orchestrator = new CopyOrchestrator(_currentConfig, Log);
+                AttachJitRenewal(_orchestrator);
                 _orchestrator.TablesUpdated += Orchestrator_TablesUpdated;
                 _orchestrator.StatusUpdated += Orchestrator_StatusUpdated;
                 _orchestrator.TimestampsUpdated += Orchestrator_TimestampsUpdated;
@@ -1111,7 +1117,7 @@ namespace DBSyncTool
 
                 // Discovery inside Run All rebuilt the table list from the current strategy
                 _pendingStrategyClears.Clear();
-            }, autoRetryFailed: true);
+            }, autoRetryFailed: true, longRun: true);
         }
 
         private void BtnStop_Click(object sender, EventArgs e)
@@ -1857,8 +1863,16 @@ namespace DBSyncTool
         /// checkbox is on, failed tables are retried automatically before the operation counts
         /// as finished (so post-transfer actions in the finally block see the final result).
         /// </param>
-        private async Task ExecuteOperationAsync(Func<Task> operation, bool autoRetryFailed = false)
+        /// <param name="longRun">
+        /// True for Process Tables / Run All / Retry Failed: JIT credentials with less than an
+        /// hour left are confirmed before such a run starts (see ConfirmJitValidityForRun).
+        /// </param>
+        private async Task ExecuteOperationAsync(Func<Task> operation, bool autoRetryFailed = false, bool longRun = false)
         {
+            // Expired or soon expiring JIT credentials: ask before anything starts
+            if (!ConfirmJitValidityForRun(longRun))
+                return;
+
             try
             {
                 _isExecuting = true;
