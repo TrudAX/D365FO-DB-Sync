@@ -163,6 +163,21 @@ DELETE FROM ZZCOLSTORE WHERE RECID % 2000 = 4;
     Assert-Equal 'OptimizedIncremental' (Get-TableResult $r ZZCOLSTORE).mode 'route of the columnstore table'
 }
 
+Test 'table without SysRowVersion: first copy is streamed, later runs write only the changes' {
+    Use-Fresh; Make-TargetDiffer; Set-TestConfig
+    $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'norowver_first'
+    Assert-RunOk $r -Tables ZZNOROWVER
+    if ($Rows / 5 -ge 50000) { Assert-That ((Get-TableResult $r ZZNOROWVER).strategy -match 'STREAM') 'a first copy of 50,000+ rows is streamed' }
+    $script:SourceDirty = $true
+    Invoke-SourceSql "UPDATE ZZNOROWVER SET QTY = QTY + 1, RECVERSION = RECVERSION + 1, MODIFIEDDATETIME = '2026-02-01' WHERE RECID IN ($($base + 10), $($base + 20), $($base + 30)); DELETE FROM ZZNOROWVER WHERE RECID = $($base + 40);"
+    $r = Invoke-Tool @('run', '--tables', 'ZZNOROWVER') 'norowver_second'
+    Assert-RunOk $r -Tables ZZNOROWVER
+    $t = Get-TableResult $r ZZNOROWVER
+    Assert-That ($t.strategy -notmatch 'STREAM') "a table that was copied before is not reloaded in full (strategy: $($t.strategy))"
+    Assert-Equal 'StandardDelta' $t.mode 'route of the second run'
+    Assert-Equal 3 $t.comparison.modified 'modified rows found by the delta comparison'
+    Assert-Equal 1 $t.comparison.deletedFromAxDb 'deleted rows found by the delta comparison'
+}
 Test 'incremental: change above the threshold switches to TRUNCATE' {
     Use-Synced
     Invoke-TargetSql 'UPDATE ZZLARGE SET RECVERSION = RECVERSION + 1000 WHERE RECID % 5 < 3'
@@ -478,3 +493,4 @@ Write-Host ("`n{0} passed, {1} failed, {2} skipped in {3}s. Details: {4}" -f $su
 
 if (-not $KeepDatabases) { try { Remove-TestDatabases } catch { Write-Host "Could not remove the test databases: $($_.Exception.Message)" } }
 exit $(if ($failed -gt 0) { 1 } else { 0 })
+

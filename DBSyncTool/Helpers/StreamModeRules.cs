@@ -67,10 +67,14 @@ namespace DBSyncTool.Helpers
         ///  - UseTruncate (-truncate / Force truncate mode): yes, any strategy (TRUNCATE + full fetch)
         ///  - optimized mode (both saved timestamps present): never - incremental only loads
         ///    RecId + SysRowVersion control data
-        ///  - RecId strategy copying the whole table (records to copy >= Tier2 rows): yes - the
-        ///    standard route ends with AxDB = fetched set (TRUNCATE or delta incl. the delete
-        ///    below MinRecId). A saved MaxRecId does not matter: it only marks rows unchanged in
-        ///    the delta comparison, the end state is the same.
+        ///  - RecId strategy copying the whole table (records to copy >= Tier2 rows) for the
+        ///    FIRST time (no saved timestamps and no saved MaxRecId): yes - the table is filled
+        ///    from scratch anyway.
+        ///  - the same table once it has a saved MaxRecId (a table without SysRowVersion that was
+        ///    copied before): never. The standard route fetches it, compares it with AxDB and
+        ///    writes only the changed rows; streaming would TRUNCATE and reload the whole table
+        ///    and rebuild its indexes on every run (measured on 56 such tables in one daily run:
+        ///    13 minutes of table time became 61, with the same end state).
         ///  - everything else (newest-N RecId copies, SQL strategies without -truncate): never
         /// and in every "yes" case only when <see cref="IsLarge"/>.
         /// </summary>
@@ -93,10 +97,11 @@ namespace DBSyncTool.Helpers
             }
             else if (table.StrategyType == CopyStrategyType.RecId &&
                      table.Tier2RowCount > 0 &&
-                     table.RecordsToCopy >= table.Tier2RowCount)
+                     table.RecordsToCopy >= table.Tier2RowCount &&
+                     table.StoredMaxRecId == null)
             {
-                why = $"RecId strategy copies the whole table ({table.RecordsToCopy:N0} >= {table.Tier2RowCount:N0} Tier2 rows) " +
-                      "and no saved timestamps - AxDB ends equal to the fetched set";
+                why = $"first copy of the whole table ({table.RecordsToCopy:N0} >= {table.Tier2RowCount:N0} Tier2 rows, " +
+                      "no saved values) - AxDB ends equal to the fetched set";
             }
             else
             {
