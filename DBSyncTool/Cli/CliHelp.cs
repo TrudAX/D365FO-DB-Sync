@@ -63,11 +63,11 @@ EXIT CODES
 
 EXAMPLES
   dotnet DBSyncTool.dll list-configs
-  dotnet DBSyncTool.dll discover --config sit
-  dotnet DBSyncTool.dll run --config sit --retry-failed 2
-  dotnet DBSyncTool.dll run --config sit --tables CUSTTABLE,SALESLINE --no-save
-  dotnet DBSyncTool.dll run --config sit --failed-from Logs\sit_20260101_120000\result.json
-  dotnet DBSyncTool.dll run --config sit --post-actions
+  dotnet DBSyncTool.dll discover --config MyConfig
+  dotnet DBSyncTool.dll run --config MyConfig --retry-failed 2
+  dotnet DBSyncTool.dll run --config MyConfig --tables CUSTTABLE,SALESLINE --no-save
+  dotnet DBSyncTool.dll run --config MyConfig --failed-from Logs\MyConfig_20260101_120000\result.json
+  dotnet DBSyncTool.dll run --config MyConfig --post-actions
 ";
     }
 }

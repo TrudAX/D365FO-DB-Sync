@@ -16,7 +16,7 @@ The D365FO Database Sync Tool is a Windows Forms application designed to synchro
 - **Platform:** Windows Forms (.NET)
 - **Deployment:** Local installation on D365FO development VMs (Windows Server 2022)
 - **Source Database:** Azure SQL Database (Tier2) - SQL Authentication only
-- **Target Database:** Local SQL Server 2019+ (AxDB) - SQL Authentication only
+- **Target Database:** Local SQL Server 2022 or later (AxDB) - SQL Authentication only
 
 ### 1.3 Key Features
 
