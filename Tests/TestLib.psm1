@@ -5,11 +5,14 @@
 $script:Ctx = $null
 
 function Initialize-TestContext {
-    param([string]$Server, [string]$AppDir, [string]$OutDir, [int]$Rows, [string]$Login, [string]$Password)
+    param([string]$Server, [string]$AppDir, [string]$OutDir, [int]$Rows, [int]$Worker)
+    # Every worker has its own databases, login and program folder, so tests can run side by side.
     $script:Ctx = [pscustomobject]@{
         Server = $Server; AppDir = $AppDir; OutDir = $OutDir; Rows = $Rows
-        Source = 'DBSyncToolTest_Src'; Target = 'DBSyncToolTest_Dst'
-        Login = $Login; Password = $Password; ConfigName = 'autotest'; RunNumber = 0
+        Source = "DBSyncToolTest_Src$Worker"; Target = "DBSyncToolTest_Dst$Worker"
+        Base = 'DBSyncToolTest_Base'; BackupFile = ''
+        Login = "DBSyncToolTest$Worker"; Password = 'T' + [guid]::NewGuid().ToString('N') + '!a1'   # new password every run
+        ConfigName = 'autotest'; RunNumber = 0
         BaseRecId = 5637144576L
     }
     $script:Ctx
@@ -40,26 +43,90 @@ function Invoke-TestSql {
 function Invoke-SourceSql { param([string]$Query, [switch]$Scalar) if ($Scalar) { Invoke-TestSql -Database $script:Ctx.Source -Query $Query -Scalar } else { Invoke-TestSql -Database $script:Ctx.Source -Query $Query -NonQuery | Out-Null } }
 function Invoke-TargetSql { param([string]$Query, [switch]$Scalar) if ($Scalar) { Invoke-TestSql -Database $script:Ctx.Target -Query $Query -Scalar } else { Invoke-TestSql -Database $script:Ctx.Target -Query $Query -NonQuery | Out-Null } }
 
-function Reset-TestDatabase {
-    # Recreates the source and/or the target with identical content and gives the tool's login access.
-    param([ValidateSet('Source', 'Target', 'Both')][string]$Which = 'Both')
-    $script = Join-Path $PSScriptRoot 'TestDatabase.sql'
-    $list = @()
-    if ($Which -in 'Source', 'Both') { $list += , @($script:Ctx.Source, 0) }
-    if ($Which -in 'Target', 'Both') { $list += , @($script:Ctx.Target, 1) }
-    foreach ($item in $list) {
-        $db = $item[0]
-        $output = & sqlcmd -S $script:Ctx.Server -E -I -b -v "DB=$db" "ROWS=$($script:Ctx.Rows)" "TRIGGER=$($item[1])" -i $script 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "Creating $db failed: $($output -join ' ')" }
-        Invoke-TestSql -Database $db -NonQuery -Query "CREATE USER [$($script:Ctx.Login)] FOR LOGIN [$($script:Ctx.Login)]; ALTER ROLE db_owner ADD MEMBER [$($script:Ctx.Login)];" | Out-Null
-    }
+function Get-ScratchFolder {
+    # Folder of tempdb: the SQL Server service can write there, and these databases are as short-lived as tempdb.
+    $file = Invoke-TestSql -Scalar -Query 'SELECT physical_name FROM tempdb.sys.database_files WHERE file_id = 1'
+    $file.Substring(0, $file.LastIndexOf('\'))
 }
 
-function Remove-TestDatabases {
-    foreach ($db in $script:Ctx.Source, $script:Ctx.Target) {
-        Invoke-TestSql -NonQuery -Query "IF DB_ID('$db') IS NOT NULL BEGIN ALTER DATABASE [$db] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [$db]; END" | Out-Null
+function New-TestBackup {
+    # Builds the test database once and backs it up; every test restores it from there, which is faster than building it.
+    $ctx = $script:Ctx; $db = $ctx.Base
+    $ctx.BackupFile = "$(Get-ScratchFolder)\$db.bak"
+    $output = & sqlcmd -S $ctx.Server -E -I -b -v "DB=$db" "ROWS=$($ctx.Rows)" -i (Join-Path $PSScriptRoot 'TestDatabase.sql') 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Creating $db failed: $($output -join ' ')" }
+    # a small log file: a restore has to write the whole file
+    Invoke-TestSql -Database $db -NonQuery -Query "CHECKPOINT; DBCC SHRINKFILE (2, 8) WITH NO_INFOMSGS;" | Out-Null
+    Invoke-TestSql -NonQuery -Query "BACKUP DATABASE [$db] TO DISK = N'$($ctx.BackupFile)' WITH INIT, FORMAT, COPY_ONLY" | Out-Null
+    Remove-TestDatabase $db
+}
+
+function Remove-TestBackup {
+    $ctx = $script:Ctx
+    Remove-TestDatabase $ctx.Base
+    if ($ctx.BackupFile) { Invoke-TestSql -NonQuery -Query "EXEC master.sys.xp_delete_files N'$($ctx.BackupFile)'" | Out-Null }
+}
+
+function Initialize-TestLogin {
+    $ctx = $script:Ctx
+    Invoke-TestSql -NonQuery -Query "IF SUSER_ID('$($ctx.Login)') IS NULL CREATE LOGIN [$($ctx.Login)] WITH PASSWORD = '$($ctx.Password)', CHECK_POLICY = OFF ELSE ALTER LOGIN [$($ctx.Login)] WITH PASSWORD = '$($ctx.Password)';" | Out-Null
+}
+
+function Reset-TestDatabase {
+    # Restores the source and/or the target with identical content and gives the tool's login access.
+    param([ValidateSet('Source', 'Target', 'Both')][string]$Which = 'Both')
+    $ctx = $script:Ctx; $folder = $ctx.BackupFile.Substring(0, $ctx.BackupFile.LastIndexOf('\'))
+    $list = @(if ($Which -ne 'Target') { $ctx.Source }; if ($Which -ne 'Source') { $ctx.Target })
+    foreach ($db in $list) {
+        Remove-TestDatabase $db     # restoring over an existing database takes several times as long
+        Invoke-TestSql -NonQuery -Query @"
+RESTORE DATABASE [$db] FROM DISK = N'$($ctx.BackupFile)' WITH
+    MOVE N'$($ctx.Base)' TO N'$folder\$db.mdf', MOVE N'$($ctx.Base)_log' TO N'$folder\$db.ldf';
+"@ | Out-Null
+        Invoke-TestSql -Database $db -NonQuery -Query "CREATE USER [$($ctx.Login)] FOR LOGIN [$($ctx.Login)]; ALTER ROLE db_owner ADD MEMBER [$($ctx.Login)];" | Out-Null
     }
-    Invoke-TestSql -NonQuery -Query "IF SUSER_ID('$($script:Ctx.Login)') IS NOT NULL DROP LOGIN [$($script:Ctx.Login)]" | Out-Null
+    # the trigger exists only in the target: it must be enabled again after every load
+    if ($Which -ne 'Source') { Invoke-TargetSql 'CREATE TRIGGER ZZSMALL_TRG ON ZZSMALL AFTER INSERT, UPDATE, DELETE AS BEGIN SET NOCOUNT ON; END' }
+}
+
+function Remove-TestDatabase {
+    param([Parameter(Mandatory)][string]$Name)
+    Invoke-TestSql -NonQuery -Query "IF DATABASEPROPERTYEX('$Name', 'Status') = 'ONLINE' ALTER DATABASE [$Name] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE IF EXISTS [$Name];" | Out-Null
+}
+
+function Remove-WorkerDatabases {
+    # The databases and the login of this context's worker.
+    $ctx = $script:Ctx
+    Remove-TestDatabase $ctx.Source
+    Remove-TestDatabase $ctx.Target
+    Invoke-TestSql -NonQuery -Query "IF SUSER_ID('$($ctx.Login)') IS NOT NULL DROP LOGIN [$($ctx.Login)]" | Out-Null
+}
+
+function Open-TestTransaction {
+    # Runs a statement in a transaction that stays open until Close-TestTransaction, in its own session.
+    param([Parameter(Mandatory)][string]$Database, [Parameter(Mandatory)][string]$Query)
+    $conn = New-Object System.Data.SqlClient.SqlConnection "Server=$($script:Ctx.Server);Database=$Database;Integrated Security=true;TrustServerCertificate=true;Pooling=false;Application Name=DBSyncToolTests"
+    $conn.Open()
+    $cmd = $conn.CreateCommand(); $cmd.CommandText = "BEGIN TRAN; $Query"; [void]$cmd.ExecuteNonQuery()
+    $cmd.CommandText = 'SELECT @@SPID'
+    [pscustomobject]@{ Connection = $conn; SessionId = [int]$cmd.ExecuteScalar() }
+}
+
+function Close-TestTransaction {
+    param([Parameter(Mandatory)]$Transaction, [switch]$Commit)
+    try { $cmd = $Transaction.Connection.CreateCommand(); $cmd.CommandText = $(if ($Commit) { 'COMMIT' } else { 'ROLLBACK' }); [void]$cmd.ExecuteNonQuery() }
+    finally { $Transaction.Connection.Dispose() }
+}
+
+function Wait-ForBlockedSession {
+    # True as soon as another session waits for a lock of this transaction, false when the time is up.
+    param([Parameter(Mandatory)]$Transaction, [int]$TimeoutSeconds = 60)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        if ((Invoke-TestSql -Scalar -Query "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id = $($Transaction.SessionId)") -gt 0) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    $false
 }
 
 # ---- configuration ----
@@ -170,7 +237,10 @@ function Compare-TestTable {
     $cols = (Invoke-TestSql -Database $ctx.Source -Query "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('$Table') AND system_type_id <> 189 AND name <> 'SYSROWVERSION' ORDER BY column_id" | ForEach-Object { "[$($_.name)]" }) -join ', '
     $src = "SELECT $cols FROM [$($ctx.Source)].dbo.[$Table]" + $(if ($SourceFilter) { " WHERE $SourceFilter" })
     $dst = "SELECT $cols FROM [$($ctx.Target)].dbo.[$Table]" + $(if ($TargetFilter) { " WHERE $TargetFilter" })
-    $r = (Invoke-TestSql -Query "SELECT (SELECT COUNT(*) FROM ($src) s) AS src_rows, (SELECT COUNT(*) FROM ($dst) d) AS dst_rows, (SELECT COUNT(*) FROM ($src EXCEPT $dst) a) AS only_src, (SELECT COUNT(*) FROM ($dst EXCEPT $src) b) AS only_dst")[0]
+    # Every table has a unique key, so with equal row counts one direction is enough: if each source row is in
+    # the target, there is no room for another one. The other direction is only read for the failure message.
+    $r = (Invoke-TestSql -Query "SELECT (SELECT COUNT(*) FROM ($src) s) AS src_rows, (SELECT COUNT(*) FROM ($dst) d) AS dst_rows, (SELECT COUNT(*) FROM ($src EXCEPT $dst) a) AS only_src, 0 AS only_dst")[0]
+    if ($r.only_src -ne 0 -or $r.src_rows -ne $r.dst_rows) { $r.only_dst = Invoke-TestSql -Scalar -Query "SELECT COUNT(*) FROM ($dst EXCEPT $src) b" }
     [pscustomobject]@{ Table = $Table; SourceRows = $r.src_rows; TargetRows = $r.dst_rows; OnlyInSource = $r.only_src; OnlyInTarget = $r.only_dst
         Equal = ($r.only_src -eq 0 -and $r.only_dst -eq 0 -and $r.src_rows -eq $r.dst_rows) }
 }

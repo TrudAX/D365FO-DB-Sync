@@ -1,8 +1,9 @@
 # Automated tests
 
 `Run-Tests.ps1` tests the copy logic end to end without a Tier2 environment and without the window.
-It creates two small databases on the local SQL Server, runs the tool in its command-line mode
-through every copy route, and compares source and target row by row afterwards.
+It creates small databases on the local SQL Server, runs the tool in its command-line mode
+through every copy route, and compares source and target row by row afterwards. By default four
+tests run at the same time, each worker with its own source and target.
 
 ```powershell
 pwsh Tests\Run-Tests.ps1
@@ -15,7 +16,7 @@ passed) or 1.
 PASS  first copy: no saved values, target out of date  (9.8s)
 PASS  incremental: changes in the source and in the target  (11.2s)
 ...
-19 passed, 0 failed, 0 skipped in 246.0s. Details: Tests\out\20260101_120000\results.json
+25 passed, 0 failed, 0 skipped in 155.9s. Details: Tests\out\20260101_120000\results.json
 ```
 
 ## What it needs
@@ -29,12 +30,12 @@ Only what it creates, and it removes it at the end (keep it with `-KeepDatabases
 
 | | |
 |---|---|
-| Databases | `DBSyncToolTest_Src` (plays Tier2) and `DBSyncToolTest_Dst` (plays AxDB) |
-| SQL login | `DBSyncToolTest`, db_owner of those two databases only, new random password every run |
-| Files | `Tests\out\<time>\` : the program built for the test (`app`), the output folder of every tool run, `results.json` |
+| Databases | per worker `DBSyncToolTest_Src<n>` (plays Tier2) and `DBSyncToolTest_Dst<n>` (plays AxDB), in the folder of tempdb; `DBSyncToolTest_Base` and its backup file, from which they are restored |
+| SQL logins | `DBSyncToolTest<n>`, db_owner of the worker's two databases only, new random password every run |
+| Files | `Tests\out\<time>\` : the program built for the test (`app`), per worker `w<n>` with the output folder of every tool run (`alone` for the tests that run by themselves), `results`, `results.json`. The workers' program copies are removed at the end |
 
-Your configurations and your AxDB are not used: the program is built into its own folder with its
-own `Config` folder.
+Your configurations and your AxDB are not used: every worker has its own copy of the program with its
+own `Config` folder. The names are fixed, so start only one test run at a time on a SQL Server.
 
 ## Options
 
@@ -44,7 +45,8 @@ own `Config` folder.
 | `-AppDir .\publish` | test an already built program instead of building one |
 | `-Rows 300000` | rows of the largest test table (default 300,000; at least 250,000 so it is read in two chunks) |
 | `-Server localhost` | SQL Server instance |
-| `-KeepDatabases` | leave the databases and the login in place to look at them |
+| `-Workers 4` | tests running at the same time (1 to 8, default 4) |
+| `-KeepDatabases` | leave the databases and the logins in place to look at them; with `-Workers 1` and a filter for one test they show the state after that test. The next run removes them |
 
 ## The test databases
 
@@ -96,5 +98,9 @@ Test 'my scenario' {
 ```
 
 `$r.Result` is the run's `result.json`, `$r.Log` its `run.log`, `$r.Dir` its output folder.
+Tests run in any order and beside each other, so a test uses only its own source and target. One that
+has to catch a moment of a running copy is declared with `Test -Alone 'name' { ... }`: it runs at the
+end with nothing beside it. To hold a lock or keep a transaction open, use `Open-TestTransaction` /
+`Close-TestTransaction` instead of a fixed waiting time.
 A test that depends on timing calls `Skip 'reason'` when it could not catch the moment; that is
 reported as SKIP, not as a failure.
