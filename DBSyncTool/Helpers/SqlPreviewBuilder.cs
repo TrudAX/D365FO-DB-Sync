@@ -36,7 +36,7 @@ namespace DBSyncTool.Helpers
                 sql.AppendLine($"  AND NOT EXISTS (SELECT 1 FROM sys.foreign_keys fk                 -- disabling one of these would");
                 sql.AppendLine($"                  WHERE fk.referenced_object_id = i.object_id      -- silently disable the FK too,");
                 sql.AppendLine($"                    AND fk.key_index_id = i.index_id)              -- and a REBUILD never restores it");
-                sql.AppendLine($"ALTER INDEX [<each index above>] ON [{table.TableName}] DISABLE");
+                sql.AppendLine(StreamIndexSql.Disable(table.TableName, "<each index above>"));
             }
             else if (threshold > 0)
             {
@@ -52,7 +52,9 @@ namespace DBSyncTool.Helpers
 
             if (disables)
             {
-                sql.AppendLine($"ALTER INDEX [<each index above>] ON [{table.TableName}] REBUILD       -- also on error/cancellation");
+                sql.AppendLine(StreamIndexSql.Rebuild(table.TableName, "<each index above>") + "       -- also on error/cancellation");
+                sql.AppendLine("--   index with ROW / PAGE compression: REBUILD WITH (DATA_COMPRESSION = <the same>), a DISABLE loses it");
+                sql.AppendLine($"--   (kept meanwhile in the extended property {Services.IndexCompressionStore.PropertyName} of the index)");
                 sql.AppendLine("--   a rebuild that fails (duplicate key on a unique index) leaves that index disabled");
                 sql.AppendLine("--   and blocks the next run until Rebuild Indexes has put it back");
             }
@@ -343,9 +345,11 @@ namespace DBSyncTool.Helpers
             sql.AppendLine("-- In EVERY outcome (success, AxDB/Tier2 error, Stop - without the cancellation token, on a fresh");
             sql.AppendLine("-- connection if the bulk copy broke the old one), one index after the other:");
             sql.AppendLine(StreamIndexSql.Rebuild(t, "<index>") + "   -- each index disabled above (or found disabled with the marker)");
+            sql.AppendLine("-- index with ROW / PAGE compression: REBUILD WITH (DATA_COMPRESSION = <the same>), a DISABLE loses it");
+            sql.AppendLine($"-- (kept meanwhile in the extended property {Services.IndexCompressionStore.PropertyName} of the index)");
             sql.AppendLine(StreamIndexSql.DropMarker(t, "<index>") + "   -- only after a successful rebuild");
             sql.AppendLine("-- A failed rebuild (e.g. duplicates for a unique index) → InsertError naming the index, the duplicate");
-            sql.AppendLine("-- check and the REBUILD statement to run; its marker stays, so the next STREAM run rebuilds it;");
+            sql.AppendLine("-- check; its marker stays: the next run is blocked until Rebuild Indexes has repaired the index;");
             sql.AppendLine("-- the other indexes are still rebuilt");
             sql.AppendLine($"ALTER TABLE [{t}] ENABLE TRIGGER ALL             -- always re-enabled, also on error");
             sql.AppendLine("-- On error the table may be partially filled (FetchError / InsertError); the retry starts with the TRUNCATE again");
