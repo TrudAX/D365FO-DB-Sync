@@ -13,7 +13,7 @@ namespace DBSyncTool.Services
     /// still there when the process was killed and Rebuild Indexes repairs the table later.
     /// Used by both routes that disable indexes (STREAM and in-memory TRUNCATE) and by Rebuild Indexes.
     /// </summary>
-    public static class IndexCompressionKeeper
+    public static class IndexCompressionStore
     {
         public const string PropertyName = "DBSyncTool_IndexCompression";
 

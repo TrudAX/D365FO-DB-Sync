@@ -54,7 +54,7 @@ namespace DBSyncTool.Helpers
             {
                 sql.AppendLine(StreamIndexSql.Rebuild(table.TableName, "<each index above>") + "       -- also on error/cancellation");
                 sql.AppendLine("--   index with ROW / PAGE compression: REBUILD WITH (DATA_COMPRESSION = <the same>), a DISABLE loses it");
-                sql.AppendLine($"--   (kept meanwhile in the extended property {Services.IndexCompressionKeeper.PropertyName} of the index)");
+                sql.AppendLine($"--   (kept meanwhile in the extended property {Services.IndexCompressionStore.PropertyName} of the index)");
                 sql.AppendLine("--   a rebuild that fails (duplicate key on a unique index) leaves that index disabled");
                 sql.AppendLine("--   and blocks the next run until Rebuild Indexes has put it back");
             }
@@ -346,7 +346,7 @@ namespace DBSyncTool.Helpers
             sql.AppendLine("-- connection if the bulk copy broke the old one), one index after the other:");
             sql.AppendLine(StreamIndexSql.Rebuild(t, "<index>") + "   -- each index disabled above (or found disabled with the marker)");
             sql.AppendLine("-- index with ROW / PAGE compression: REBUILD WITH (DATA_COMPRESSION = <the same>), a DISABLE loses it");
-            sql.AppendLine($"-- (kept meanwhile in the extended property {Services.IndexCompressionKeeper.PropertyName} of the index)");
+            sql.AppendLine($"-- (kept meanwhile in the extended property {Services.IndexCompressionStore.PropertyName} of the index)");
             sql.AppendLine(StreamIndexSql.DropMarker(t, "<index>") + "   -- only after a successful rebuild");
             sql.AppendLine("-- A failed rebuild (e.g. duplicates for a unique index) → InsertError naming the index, the duplicate");
             sql.AppendLine("-- check; its marker stays: the next run is blocked until Rebuild Indexes has repaired the index;");

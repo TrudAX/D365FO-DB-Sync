@@ -311,7 +311,7 @@ namespace DBSyncTool.Services
         private async Task DisableIndexAsync(
             string tableName, string indexName, SqlConnection connection, CancellationToken cancellationToken)
         {
-            await IndexCompressionKeeper.RememberAsync(tableName, indexName, connection, TriggerCommandTimeoutSeconds, cancellationToken);
+            await IndexCompressionStore.RememberAsync(tableName, indexName, connection, TriggerCommandTimeoutSeconds, cancellationToken);
             await ExecuteNonQueryAsync(StreamIndexSql.Disable(tableName, indexName), connection, null, cancellationToken, TriggerCommandTimeoutSeconds);
         }
 
@@ -326,14 +326,14 @@ namespace DBSyncTool.Services
             int timeoutSeconds, bool logDuration, CancellationToken cancellationToken)
         {
             var stopwatch = Stopwatch.StartNew();
-            string sql = await IndexCompressionKeeper.GetRebuildSqlAsync(
+            string sql = await IndexCompressionStore.GetRebuildSqlAsync(
                 StreamIndexSql.Rebuild(tableName, indexName), tableName, indexName, connection, timeoutSeconds);
             if (!logDuration)
                 _logger($"[AxDB SQL] {sql}");
             await ExecuteNonQueryAsync(sql, connection, null, cancellationToken, timeoutSeconds);
             if (logDuration)
                 _logger($"[AxDB SQL] {sql}   ({stopwatch.Elapsed.TotalSeconds:F2}s)");
-            await IndexCompressionKeeper.ForgetAsync(tableName, indexName, connection, TriggerCommandTimeoutSeconds, _logger);
+            await IndexCompressionStore.ForgetAsync(tableName, indexName, connection, TriggerCommandTimeoutSeconds, _logger);
         }
 
         /// <summary>
