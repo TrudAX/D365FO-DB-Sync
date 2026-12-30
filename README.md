@@ -391,10 +391,10 @@ The first attempt of run A stopped after 2 minutes with error 3624 on GENERALJOU
 
 ## Automated tests
 
-`Tests\Run-Tests.ps1` tests the copy logic end to end without a Tier2 environment: it creates two small
+`Tests\Run-Tests.ps1` tests the copy logic end to end without a Tier2 environment: it creates small
 databases on the local SQL Server, runs the tool in its command-line mode through every copy route and
 compares source and target row by row. It needs PowerShell 7, the .NET SDK, `sqlcmd` and a local SQL
-Server where you are sysadmin, takes a few minutes and touches nothing but its own two databases.
+Server where you are sysadmin, takes a few minutes and touches nothing but its own databases.
 
 ```powershell
 pwsh Tests\Run-Tests.ps1

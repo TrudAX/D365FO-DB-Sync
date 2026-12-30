@@ -25,7 +25,7 @@ dotnet run --project DBSyncTool/DBSyncTool.csproj
 # Run a configuration without the window (see "Command-Line Mode")
 dotnet DBSyncTool/bin/Debug/net9.0-windows/DBSyncTool.dll run --config MyConfig
 
-# Automated tests of the copy logic against two local test databases (see "Automated Tests")
+# Automated tests of the copy logic against local test databases (see "Automated Tests")
 pwsh Tests/Run-Tests.ps1
 ```
 
@@ -537,8 +537,9 @@ Unified sandbox / developer environments (UDE) managed in the Power Platform adm
 
 `Tests/Run-Tests.ps1` (PowerShell 7, needs sysadmin on a local SQL Server) is the regression test of the copy logic; run it after every change to `CopyOrchestrator`, `AxDbDataService`, `Tier2DataService` or the stream helpers. Details and how to add a test: `Tests/README.md`.
 
-- It builds the program into `Tests/out/<time>/app` (own `Config` folder — the user's configurations are not touched), creates `DBSyncToolTest_Src` and `DBSyncToolTest_Dst` from `Tests/TestDatabase.sql` (D365-like: `SQLDICTIONARY`, `RECID`, sequences; one table per special case: rowversion, no rowversion, columnstore + rowversion index, change-tracked nonclustered PK, FK-referenced index, trigger, System table) and a SQL login `DBSyncToolTest` with a new random password per run.
-- Every test drives the tool through the command-line mode and then compares source and target with `EXCEPT` in both directions over every column except the rowversion (`Assert-Synced`), and checks that nothing is left disabled or untrusted (`Assert-Clean`).
+- It builds the program into `Tests/out/<time>/app` (the user's configurations are not touched), builds `DBSyncToolTest_Base` once from `Tests/TestDatabase.sql` (D365-like: `SQLDICTIONARY`, `RECID`, sequences; one table per special case: rowversion, no rowversion, columnstore + rowversion index, change-tracked nonclustered PK, FK-referenced index, trigger, System table) and backs it up.
+- `-Workers` (default 4) child processes run the tests side by side. Each has its own copy of the program (the `Config` folder is inside it), databases `DBSyncToolTest_Src<n>` / `DBSyncToolTest_Dst<n>` restored from the backup, and SQL login with a random password. A worker takes the next free test by creating `results/<nr>.taken`; a test without a result file counts as failed. Tests declared `-Alone` run last, one by one. One run at a time per SQL Server: the names are fixed.
+- Every test drives the tool through the command-line mode and then compares row counts and `source EXCEPT target` over every column except the rowversion (`Assert-Synced`; enough because every table has a unique key), and checks that nothing is left disabled or untrusted (`Assert-Clean`).
 - A local SQL Server can play Tier2 because both connection strings trust the server certificate; `ApplicationIntent=ReadOnly` is ignored without an availability group.
 - Timing-dependent tests (a row changed while its table is streamed, a killed source connection) report SKIP instead of failing when they could not catch the moment.
 

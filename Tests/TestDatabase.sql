@@ -1,6 +1,6 @@
 -- Synthetic D365-like database for the DBSyncTool automated tests (Tests\Run-Tests.ps1).
--- Created twice with the same content: once as the source ("Tier2") and once as the target ("AxDB").
---   sqlcmd -S <server> -E -I -b -v DB=DBSyncToolTest_Src ROWS=300000 TRIGGER=0 -i TestDatabase.sql
+-- Built once per test run and backed up; the source ("Tier2") and the target ("AxDB") are restored from that backup.
+--   sqlcmd -S <server> -E -I -b -v DB=DBSyncToolTest_Base ROWS=300000 -i TestDatabase.sql
 -- The tables follow the D365 conventions the tool relies on: upper-case names, SQLDICTIONARY
 -- entries, RECID / RECVERSION, optional SYSROWVERSION, one SEQ_<TableId> sequence per table.
 SET NOCOUNT ON;
@@ -82,16 +82,13 @@ SELECT 5637144576 + n, 1, 5637144576, 'usmf', n FROM #n WHERE n <= $(ROWS) / 5;
 CREATE TABLE ZZFKCHILDKEEP (ID int NOT NULL PRIMARY KEY, PARENTKEY bigint NULL CONSTRAINT FK_ZZFKCHILDKEEP_PARENT REFERENCES ZZFKPARENT (PARENTKEY));
 GO
 
--- 6) Small table. In the target it carries a trigger that must be enabled again after every load.
+-- 6) Small table. In the target it gets a trigger (Reset-TestDatabase) that must be enabled again after every load.
 CREATE TABLE ZZSMALL (
     RECID bigint NOT NULL, RECVERSION int NOT NULL, PARTITION bigint NOT NULL, DATAAREAID nvarchar(4) NOT NULL,
     TXT nvarchar(100) NOT NULL, SYSROWVERSION rowversion NOT NULL,
     CONSTRAINT I_90006RECID PRIMARY KEY CLUSTERED (RECID));
 INSERT ZZSMALL (RECID, RECVERSION, PARTITION, DATAAREAID, TXT)
 SELECT 5637144576 + n, 1, 5637144576, 'usmf', CONCAT('Text ', n) FROM #n WHERE n <= 500;
-GO
-IF $(TRIGGER) = 1
-    EXEC ('CREATE TRIGGER ZZSMALL_TRG ON ZZSMALL AFTER INSERT, UPDATE, DELETE AS BEGIN SET NOCOUNT ON; END');
 GO
 
 -- 7) System-style table: not in SQLDICTIONARY, no RECID

@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-    Automated tests of the copy logic, run against two small local SQL Server databases.
+    Automated tests of the copy logic, run against small local SQL Server databases.
 
 .DESCRIPTION
-    Builds the tool into an isolated folder, creates the databases DBSyncToolTest_Src ("Tier2")
-    and DBSyncToolTest_Dst ("AxDB") plus a SQL login for the tool, runs every scenario through
-    the command-line mode (dotnet DBSyncTool.dll run ...) and compares source and target row by
-    row afterwards. Nothing outside these two databases is touched. See Tests\README.md.
+    Builds the tool into an isolated folder and starts several workers. Each worker has its own
+    databases DBSyncToolTest_Src<n> ("Tier2") and DBSyncToolTest_Dst<n> ("AxDB"), SQL login and copy
+    of the program, takes the next test that is not taken yet, runs it through the command-line mode
+    (dotnet DBSyncTool.dll run ...) and compares source and target row by row afterwards.
+    Nothing outside these databases, logins and one backup file is touched. See Tests\README.md.
 
     Needs: PowerShell 7, the .NET SDK, sqlcmd, and a local SQL Server where the current Windows
     user is sysadmin (a D365FO development VM).
@@ -25,13 +26,19 @@ param(
     [int]$Rows = 300000,            # rows of the largest test table (at least 250,000: two read chunks)
     [string]$AppDir,                # an already built program; default: build into the output folder
     [string]$OutDir,
-    [switch]$KeepDatabases          # leave the test databases and the login in place afterwards
+    [ValidateRange(1, 8)][int]$Workers = 4,   # tests running at the same time
+    [switch]$KeepDatabases,         # leave the test databases and the logins in place afterwards
+    # set by the script itself when it starts a worker
+    [int]$Worker = 0,
+    [string]$BackupFile,
+    [switch]$AloneTests
 )
 $ErrorActionPreference = 'Stop'
+if ($Worker -gt 0 -and -not $BackupFile) { throw '-Worker is internal; use -Workers <number>' }
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot ("out\" + (Get-Date -Format 'yyyyMMdd_HHmmss')) }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$OutDir = (Resolve-Path $OutDir).Path
+$OutDir = (Resolve-Path $OutDir).Path.TrimEnd('\')     # a backslash before the closing quote would break the workers' arguments
 Import-Module (Join-Path $PSScriptRoot 'TestLib.psm1') -Force
 
 # ---- program under test ----
@@ -41,19 +48,19 @@ if (-not $AppDir) {
     $build = & dotnet build (Join-Path $repo 'DBSyncTool\DBSyncTool.csproj') -c Debug -o $AppDir -nologo -v q 2>&1
     if ($LASTEXITCODE -ne 0) { $build | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }; throw 'Build failed' }
 }
-$AppDir = (Resolve-Path $AppDir).Path
+$AppDir = (Resolve-Path $AppDir).Path.TrimEnd('\')
 if (-not (Test-Path (Join-Path $AppDir 'DBSyncTool.dll'))) { throw "DBSyncTool.dll not found in $AppDir" }
 
-# ---- SQL login for the tool (it supports SQL authentication only); new password every run ----
-$login = 'DBSyncToolTest'
-$password = 'T' + [guid]::NewGuid().ToString('N') + '!a1'
-$ctx = Initialize-TestContext -Server $Server -AppDir $AppDir -OutDir $OutDir -Rows $Rows -Login $login -Password $password
-Invoke-TestSql -NonQuery -Query "IF SUSER_ID('$login') IS NULL CREATE LOGIN [$login] WITH PASSWORD = '$password', CHECK_POLICY = OFF ELSE ALTER LOGIN [$login] WITH PASSWORD = '$password';" | Out-Null
+$ctx = Initialize-TestContext -Server $Server -AppDir $AppDir -OutDir $OutDir -Rows $Rows -Worker $Worker
+$ctx.BackupFile = $BackupFile
 
 $base = $ctx.BaseRecId
 $script:SourceDirty = $true      # the databases do not exist yet
 $tests = [System.Collections.Generic.List[object]]::new()
-function Test([string]$Name, [scriptblock]$Body) { $tests.Add([pscustomobject]@{ Name = $Name; Body = $Body }) }
+function Test([string]$Name, [scriptblock]$Body, [switch]$Alone) {
+    # -Alone: the test has to catch a moment of a running copy; it runs after the others, with nothing beside it.
+    $tests.Add([pscustomobject]@{ Name = $Name; Body = $Body; Alone = [bool]$Alone; Number = $tests.Count + 1 })
+}
 function Skip([string]$Why) { throw "SKIP: $Why" }
 
 function Use-Fresh {
@@ -404,17 +411,14 @@ Test 'stop file: clean stop, then a repairing run' {
     Use-Fresh; Make-TargetDiffer
     Set-TestConfig -Set @{ truncateAllTables = $true }
     # another session holds the target table, so the load waits until the stop arrives
-    $holder = Start-Job -ScriptBlock { param($server, $db)
-        $c = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Database=$db;Integrated Security=true;TrustServerCertificate=true"; $c.Open()
-        $q = $c.CreateCommand(); $q.CommandTimeout = 120
-        $q.CommandText = "BEGIN TRAN; SELECT TOP 1 RECID FROM ZZLARGE WITH (TABLOCKX, HOLDLOCK); WAITFOR DELAY '00:00:25'; ROLLBACK;"
-        [void]$q.ExecuteScalar(); $c.Close() } -ArgumentList $ctx.Server, $ctx.Target
-    Start-Sleep -Seconds 3
-    $run = Start-ToolInBackground @('run', '--tables', 'ZZLARGE')
-    Start-Sleep -Seconds 4
-    Set-Content (Join-Path $run.Dir 'stop') 'stop'
-    $r = Complete-BackgroundTool $run -TimeoutSeconds 120
-    Receive-Job $holder -Wait -AutoRemoveJob | Out-Null
+    $lock = Open-TestTransaction $ctx.Target 'SELECT TOP 1 RECID FROM ZZLARGE WITH (TABLOCKX, HOLDLOCK)'
+    try {
+        $run = Start-ToolInBackground @('run', '--tables', 'ZZLARGE')
+        $waiting = Wait-ForBlockedSession $lock
+        Set-Content (Join-Path $run.Dir 'stop') 'stop'
+        $r = Complete-BackgroundTool $run -TimeoutSeconds 120
+    } finally { Close-TestTransaction $lock }
+    Assert-That $waiting 'the load was waiting for the table when the stop came'
     Assert-Equal 130 $r.ExitCode 'exit code of a stopped run'
     Assert-Equal 'Cancelled' $r.Result.outcome 'outcome'
     Assert-Clean
@@ -446,7 +450,7 @@ Test 'indexes left disabled: run is blocked until rebuild-indexes' {
 # =====================================================================================
 # Consistency of the saved timestamps (a later incremental run must not miss a change)
 # =====================================================================================
-Test 'consistency: row changed in the source while the table is being copied' {
+Test -Alone 'consistency: row changed in the source while the table is being copied' {
     Use-Fresh
     $script:SourceDirty = $true
     Set-TestConfig
@@ -469,22 +473,18 @@ Test 'consistency: source transaction still open during the copy' {
     Use-Synced
     $script:SourceDirty = $true
     $rowA = $base + 100; $rowB = $base + 200
-    $open = Start-Job -ScriptBlock { param($server, $db, $rowA)
-        $c = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Database=$db;Integrated Security=true;TrustServerCertificate=true"; $c.Open()
-        $q = $c.CreateCommand(); $q.CommandTimeout = 120
-        $q.CommandText = "BEGIN TRAN; UPDATE ZZLARGE SET NAME = 'CHANGED-IN-OPEN-TRAN', RECVERSION = RECVERSION + 1 WHERE RECID = $rowA; WAITFOR DELAY '00:00:20'; COMMIT;"
-        [void]$q.ExecuteNonQuery(); $c.Close() } -ArgumentList $ctx.Server, $ctx.Source, $rowA
-    Start-Sleep -Seconds 4
-    Invoke-SourceSql "UPDATE ZZLARGE SET NAME = 'CHANGED-COMMITTED', RECVERSION = RECVERSION + 1 WHERE RECID = $rowB"
-    $r = Invoke-Tool @('run', '--tables', 'ZZLARGE') 'consistency_tran_first'     # sees row B, not yet row A
-    Receive-Job $open -Wait -AutoRemoveJob | Out-Null
+    $open = Open-TestTransaction $ctx.Source "UPDATE ZZLARGE SET NAME = 'CHANGED-IN-OPEN-TRAN', RECVERSION = RECVERSION + 1 WHERE RECID = $rowA"
+    try {
+        Invoke-SourceSql "UPDATE ZZLARGE SET NAME = 'CHANGED-COMMITTED', RECVERSION = RECVERSION + 1 WHERE RECID = $rowB"
+        $r = Invoke-Tool @('run', '--tables', 'ZZLARGE') 'consistency_tran_first'     # sees row B, not yet row A
+    } finally { Close-TestTransaction $open -Commit }
     Assert-Equal 0 $r.ExitCode 'exit code while the transaction is open'
     $r = Invoke-Tool @('run', '--tables', 'ZZLARGE') 'consistency_tran_second'
     Assert-Equal 0 $r.ExitCode 'exit code after the commit'
     Assert-Synced -Tables ZZLARGE
 }
 
-Test 'source connection lost in the middle of a streamed copy' {
+Test -Alone 'source connection lost in the middle of a streamed copy' {
     Use-Fresh
     Set-TestConfig -Set @{ truncateAllTables = $true }
     $run = Start-ToolInBackground @('run', '--tables', 'ZZLARGE')
@@ -566,34 +566,89 @@ Test 'ui-snapshot: every tab rendered to a PNG' {
 # =====================================================================================
 # Run
 # =====================================================================================
-$results = [System.Collections.Generic.List[object]]::new()
 $selected = @($tests | Where-Object { $_.Name -like $Filter })
-Write-Host "Running $($selected.Count) of $($tests.Count) test(s) against $Server (largest table: $Rows rows). Output: $OutDir"
-$total = [Diagnostics.Stopwatch]::StartNew()
-foreach ($test in $selected) {
-    $sw = [Diagnostics.Stopwatch]::StartNew(); $status = 'PASS'; $message = ''
-    try { & $test.Body }
-    catch {
-        $message = $_.Exception.Message
-        if ($message -like 'SKIP:*') { $status = 'SKIP'; $message = $message.Substring(5).Trim() } else { $status = 'FAIL' }
+$resultDir = Join-Path $OutDir 'results'
+
+if ($Worker -gt 0) {
+    # ---- a worker: take tests until none is left ----
+    $ctx.AppDir = $AppDir = Join-Path $OutDir "w$Worker\app"
+    $ctx.OutDir = $OutDir = Join-Path $OutDir $(if ($AloneTests) { 'alone' } else { "w$Worker" })     # never a folder of an earlier worker process
+    Initialize-TestLogin
+    foreach ($test in $selected | Where-Object Alone -eq ([bool]$AloneTests)) {
+        $file = Join-Path $resultDir ("{0:d3}" -f $test.Number)
+        try { [IO.File]::Open("$file.taken", 'CreateNew').Dispose() } catch [IO.IOException] { continue }   # another worker has it
+        $sw = [Diagnostics.Stopwatch]::StartNew(); $status = 'PASS'; $message = ''
+        try { & $test.Body }
+        catch {
+            $message = $_.Exception.Message
+            if ($message -like 'SKIP:*') { $status = 'SKIP'; $message = $message.Substring(5).Trim() } else { $status = 'FAIL' }
+        }
+        $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+        [pscustomobject]@{ test = $test.Name; status = $status; seconds = $seconds; worker = $Worker; message = $message } | ConvertTo-Json | Set-Content "$file.json" -Encoding utf8
+        $color = switch ($status) { 'PASS' { 'Green' } 'SKIP' { 'Yellow' } default { 'Red' } }
+        Write-Host ("{0}  {1}  ({2}s){3}" -f $status, $test.Name, $seconds, $(if ($message) { "`n      $message" })) -ForegroundColor $color
     }
-    $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-    $results.Add([pscustomobject]@{ test = $test.Name; status = $status; seconds = $seconds; message = $message })
-    $color = switch ($status) { 'PASS' { 'Green' } 'SKIP' { 'Yellow' } default { 'Red' } }
-    Write-Host ("{0}  {1}  ({2}s){3}" -f $status, $test.Name, $seconds, $(if ($message) { "`n      $message" })) -ForegroundColor $color
+    exit 0
 }
 
+# ---- the main process: build the test data, start the workers, collect the results ----
+if (-not $selected) { throw "No test matches the filter '$Filter'" }
+if (Test-Path $resultDir) { throw "$OutDir already holds the results of a test run" }
+New-Item -ItemType Directory $resultDir | Out-Null
+$workerCount = [math]::Max(1, [math]::Min($Workers, @($selected | Where-Object { -not $_.Alone }).Count))
+Write-Host "Running $($selected.Count) of $($tests.Count) test(s) against $Server with $workerCount worker(s) (largest table: $Rows rows). Output: $OutDir"
+$total = [Diagnostics.Stopwatch]::StartNew()
+$processes = [System.Collections.Generic.List[object]]::new()
+
+function Start-Worker([int]$Number, [switch]$Alone) {
+    $options = @('-NoProfile', '-File', "`"$PSCommandPath`"", '-Worker', $Number, '-Server', "`"$Server`"", '-Filter', "`"$Filter`"", '-Rows', $Rows,
+        '-AppDir', "`"$AppDir`"", '-OutDir', "`"$OutDir`"", '-BackupFile', "`"$($ctx.BackupFile)`"")
+    if ($Alone) { $options += '-AloneTests' }
+    Start-Process pwsh -ArgumentList $options -NoNewWindow -PassThru
+}
+
+try {
+    New-TestBackup
+    foreach ($n in 1..$workerCount) {
+        # its own copy of the program, because the configuration is in the program's folder
+        $copy = New-Item -ItemType Directory (Join-Path $OutDir "w$n\app")
+        Get-ChildItem $AppDir -Exclude Config, Logs | Copy-Item -Destination $copy -Recurse
+    }
+    if ($selected | Where-Object { -not $_.Alone }) {
+        foreach ($n in 1..$workerCount) { $processes.Add((Start-Worker $n)) }
+        $processes | Wait-Process
+    }
+    if ($selected | Where-Object Alone) {
+        $processes.Add((Start-Worker 1 -Alone))
+        $processes | Where-Object { -not $_.HasExited } | Wait-Process
+    }
+} finally {
+    $processes | Where-Object { -not $_.HasExited } | ForEach-Object { $_.Kill($true) }     # only after Ctrl+C or an error
+    try { Remove-TestBackup } catch { Write-Host "Could not remove the test backup: $($_.Exception.Message)" }
+    if (-not $KeepDatabases) {
+        foreach ($n in 1..8) {     # all possible workers: an earlier run may have left more of them behind
+            [void](Initialize-TestContext -Server $Server -AppDir $AppDir -OutDir $OutDir -Rows $Rows -Worker $n)
+            try { Remove-WorkerDatabases } catch { Write-Host "Could not remove the databases of worker ${n}: $($_.Exception.Message)" }
+            Remove-Item (Join-Path $OutDir "w$n\app") -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$results = @(foreach ($test in $selected) {
+    $file = Join-Path $resultDir ("{0:d3}.json" -f $test.Number)
+    if (Test-Path $file) { Get-Content $file -Raw | ConvertFrom-Json }
+    else {
+        Write-Host "FAIL  $($test.Name)`n      no result: its worker ended early" -ForegroundColor Red
+        [pscustomobject]@{ test = $test.Name; status = 'FAIL'; seconds = 0; worker = 0; message = 'no result: its worker ended early' }
+    }
+})
 $failed = @($results | Where-Object status -eq 'FAIL').Count
 $summary = [ordered]@{
     startedLocal = (Get-Date).AddSeconds(-$total.Elapsed.TotalSeconds).ToString('s'); seconds = [math]::Round($total.Elapsed.TotalSeconds, 1)
-    server = $Server; rows = $Rows; appDir = $AppDir
+    server = $Server; rows = $Rows; workers = $workerCount; appDir = $AppDir
     passed = @($results | Where-Object status -eq 'PASS').Count; failed = $failed; skipped = @($results | Where-Object status -eq 'SKIP').Count
     tests = $results
 }
 $summary | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $OutDir 'results.json') -Encoding utf8
 Write-Host ("`n{0} passed, {1} failed, {2} skipped in {3}s. Details: {4}" -f $summary.passed, $failed, $summary.skipped, $summary.seconds, (Join-Path $OutDir 'results.json'))
-
-if (-not $KeepDatabases) { try { Remove-TestDatabases } catch { Write-Host "Could not remove the test databases: $($_.Exception.Message)" } }
 exit $(if ($failed -gt 0) { 1 } else { 0 })
-
-
