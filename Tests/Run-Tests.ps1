@@ -443,6 +443,36 @@ Test 'indexes left disabled: run is blocked until rebuild-indexes' {
     Assert-RunOk $r
 }
 
+Test 'compressed indexes keep their compression after a large load' {
+    function Assert-Compression([string]$When) {
+        $found = Invoke-TargetSql "SELECT STRING_AGG(CONCAT(i.name COLLATE DATABASE_DEFAULT, '=', p.data_compression_desc COLLATE DATABASE_DEFAULT), ' ') WITHIN GROUP (ORDER BY i.name) FROM sys.indexes i JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id WHERE i.object_id = OBJECT_ID('ZZLARGE') AND i.name IN ('I_90001NAMEIDX', 'dboZZLARGESYSROWVERSION')" -Scalar
+        Assert-Equal 'dboZZLARGESYSROWVERSION=ROW I_90001NAMEIDX=PAGE' $found "index compression $When"
+        Assert-Equal 0 (Invoke-TargetSql "SELECT COUNT(*) FROM sys.extended_properties WHERE name = N'DBSyncTool_IndexCompression'" -Scalar) "stored compression removed $When"
+    }
+    Use-Fresh
+    Invoke-TargetSql 'ALTER INDEX I_90001NAMEIDX ON ZZLARGE REBUILD WITH (DATA_COMPRESSION = PAGE); ALTER INDEX dboZZLARGESYSROWVERSION ON ZZLARGE REBUILD WITH (DATA_COMPRESSION = ROW);'
+    Set-TestConfig
+    $r = Invoke-Tool @('run') 'compression_stream'
+    Assert-RunOk $r
+    Assert-LogContains $r 'ALTER INDEX \[I_90001NAMEIDX\] ON \[dbo\]\.\[ZZLARGE\] REBUILD' 'the streamed load rebuilt the index'
+    Assert-Compression 'after a streamed load'
+
+    Invoke-TargetSql 'UPDATE ZZLARGE SET RECVERSION = RECVERSION + 1000 WHERE RECID % 5 < 3'
+    $r = Invoke-Tool @('run') 'compression_inmemory'
+    Assert-RunOk $r
+    Assert-Equal 'OptimizedTruncate' (Get-TableResult $r ZZLARGE).mode 'route of ZZLARGE'
+    Assert-LogContains $r 'ALTER INDEX \[I_90001NAMEIDX\] ON \[dbo\]\.\[ZZLARGE\] REBUILD WITH \(DATA_COMPRESSION = PAGE\)' 'the in-memory reload rebuilt the index'
+    Assert-Compression 'after an in-memory reload'
+
+    # what a killed streamed load leaves behind: marker and stored compression on a disabled index
+    $target = "@level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'ZZLARGE', @level2type = N'INDEX', @level2name = N'I_90001NAMEIDX'"
+    Invoke-TargetSql "EXEC sys.sp_addextendedproperty @name = N'DBSyncTool_DisabledForLoad', @value = N'test', $target; EXEC sys.sp_addextendedproperty @name = N'DBSyncTool_IndexCompression', @value = N'PAGE', $target; ALTER INDEX I_90001NAMEIDX ON ZZLARGE DISABLE;"
+    $r = Invoke-Tool @('rebuild-indexes') 'compression_repair'
+    Assert-Equal 0 $r.ExitCode 'rebuild-indexes exit code'
+    Assert-Clean
+    Assert-Compression 'after rebuild-indexes'
+}
+
 # =====================================================================================
 # Consistency of the saved timestamps (a later incremental run must not miss a change)
 # =====================================================================================

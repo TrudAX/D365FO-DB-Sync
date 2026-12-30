@@ -2348,7 +2348,7 @@ namespace DBSyncTool.Services
                 if (ex is AxDbDataService.IndexRebuildException)
                 {
                     // An index disabled for the load could not be rebuilt: the message names
-                    // the index and the SQL to fix it
+                    // the index and how to repair it
                     table.Status = TableStatus.InsertError;
                     table.Error = ex.Message;
                 }

@@ -12,7 +12,8 @@ namespace DBSyncTool.Helpers
     /// process. A disabled index WITH the marker is a leftover of an interrupted run and is
     /// rebuilt; a disabled index WITHOUT it belongs to D365 and is never touched. The marker is
     /// dropped after a successful rebuild and kept when the rebuild fails.
-    /// Pure, shared by AxDbDataService.StreamInsertAsync (runtime) and SqlPreviewBuilder (Get SQL).
+    /// Pure, shared by AxDbDataService (runtime) and SqlPreviewBuilder (Get SQL). The DISABLE and REBUILD
+    /// statements are also used by the in-memory TRUNCATE route and by Rebuild Indexes.
     /// </summary>
     public static class StreamIndexSql
     {
@@ -95,19 +96,19 @@ namespace DBSyncTool.Helpers
 
         public static string Quote(string name) => "[" + name.Replace("]", "]]") + "]";
 
-        private static string Literal(string value) => "N'" + value.Replace("'", "''") + "'";
+        internal static string Literal(string value) => "N'" + value.Replace("'", "''") + "'";
 
-        private static string MarkerTarget(string tableName, string indexName) =>
+        internal static string IndexTarget(string tableName, string indexName) =>
             $"@level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = {Literal(tableName)}, " +
             $"@level2type = N'INDEX', @level2name = {Literal(indexName)}";
 
         /// <summary>Sets the marker (run BEFORE the DISABLE, so a disabled index always has it).</summary>
         public static string AddMarker(string tableName, string indexName, string utcTimestamp) =>
-            $"EXEC sys.sp_addextendedproperty @name = N'{MarkerName}', @value = {Literal(utcTimestamp)}, {MarkerTarget(tableName, indexName)}";
+            $"EXEC sys.sp_addextendedproperty @name = N'{MarkerName}', @value = {Literal(utcTimestamp)}, {IndexTarget(tableName, indexName)}";
 
         /// <summary>Removes the marker (after a successful rebuild, or a stale one on an enabled index).</summary>
         public static string DropMarker(string tableName, string indexName) =>
-            $"EXEC sys.sp_dropextendedproperty @name = N'{MarkerName}', {MarkerTarget(tableName, indexName)}";
+            $"EXEC sys.sp_dropextendedproperty @name = N'{MarkerName}', {IndexTarget(tableName, indexName)}";
 
         public static string Disable(string tableName, string indexName) =>
             $"ALTER INDEX {Quote(indexName)} ON {QualifiedTable(tableName)} DISABLE";
